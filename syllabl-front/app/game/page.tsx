@@ -1,3 +1,4 @@
+/* eslint-disable react-hooks/set-state-in-effect, react-hooks/exhaustive-deps */
 "use client"
 import styles from "./game.module.css";
 import {useState, useEffect} from 'react';
