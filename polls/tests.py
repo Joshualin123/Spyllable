@@ -104,6 +104,71 @@ class SingleSessionTests(TestCase):
         self.assertIsNone(accepted.json()["state"]["word_ends_at"])
         self.assertNotEqual(accepted.json()["state"]["word"], "ingredient")
 
+    def test_no_reuse_games_reject_a_repeated_answer(self):
+        created = post_json(
+            self.client,
+            "/polls/single/",
+            {"word_seconds": 10, "game_seconds": 120, "reuse_words": False},
+        )
+        session_id = created.json()["id"]
+        self.client.post(f"/polls/single/{session_id}/start/")
+
+        session = SingleSession.objects.get(pk=session_id)
+        self.assertFalse(session.settings["reuse_words"])
+        session.word = "ingredient"
+        session.syllables = ["in", "gre", "di", "ent"]
+        session.save(update_fields=["word", "syllables"])
+
+        first = post_json(
+            self.client, f"/polls/single/{session_id}/answer/", {"word": "enter"}
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["points"], 7)  # 5 base points at 1.3x
+        self.assertEqual(first.json()["state"]["used_words"], ["enter"])
+
+        session.refresh_from_db()
+        round_after_first = session.round
+        session.word = "ingredient"
+        session.syllables = ["in", "gre", "di", "ent"]
+        session.word_ends_at = None
+        session.save(update_fields=["word", "syllables", "word_ends_at"])
+
+        repeat = post_json(
+            self.client, f"/polls/single/{session_id}/answer/", {"word": "Enter"}
+        )
+        self.assertEqual(repeat.status_code, 400)
+        self.assertEqual(repeat.json()["message"], "Already used that word")
+        self.assertEqual(repeat.json()["points"], 0)
+        self.assertEqual(repeat.json()["state"]["used_words"], ["enter"])
+
+        session.refresh_from_db()
+        self.assertEqual(session.used_words, ["enter"])
+        self.assertEqual(session.round, round_after_first)
+
+    def test_repeated_answers_are_accepted_when_reuse_is_on(self):
+        created = post_json(
+            self.client, "/polls/single/", {"word_seconds": 10, "game_seconds": 120}
+        )
+        session_id = created.json()["id"]
+        self.client.post(f"/polls/single/{session_id}/start/")
+
+        for _attempt in range(2):
+            session = SingleSession.objects.get(pk=session_id)
+            self.assertTrue(session.settings["reuse_words"])
+            session.word = "ingredient"
+            session.syllables = ["in", "gre", "di", "ent"]
+            session.word_ends_at = None
+            session.save(update_fields=["word", "syllables", "word_ends_at"])
+
+            answer = post_json(
+                self.client, f"/polls/single/{session_id}/answer/", {"word": "enter"}
+            )
+            self.assertEqual(answer.status_code, 200)
+            self.assertEqual(answer.json()["points"], 5)
+
+        # Games that allow repeats do not store or show a used-word list.
+        self.assertEqual(answer.json()["state"]["used_words"], [])
+
 
 class MultiRoomTests(TestCase):
     def setUp(self):
@@ -304,6 +369,47 @@ class MultiRoomTests(TestCase):
             list(RoomPlayer.objects.filter(room=room).values_list("lives", flat=True)),
             [5, 5],
         )
+
+
+    def test_no_reuse_room_rejects_an_answer_used_by_another_player(self):
+        created = post_json(
+            self.client,
+            "/polls/multi/",
+            {"name": "Host", "mode": "vs", "reuse_words": False, "word_seconds": 10},
+        )
+        code = created.json()["code"]
+        token = created.json()["token"]
+        post_json(self.client, "/polls/multi/join/", {"code": code, "name": "Guest"})
+        post_json(self.client, f"/polls/multi/{code}/start/", {"token": token})
+
+        room = Room.objects.get(code=code)
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.save(update_fields=["word", "syllables"])
+        host = RoomPlayer.objects.get(token=token)
+        guest = RoomPlayer.objects.get(room=room, name="Guest")
+
+        message, points, changed, _resume = game_logic.submit_room_answer(
+            room, host, "enter", room.round
+        )
+        self.assertEqual((message, points, changed), ("Valid", 7, True))
+        room.refresh_from_db()
+        self.assertEqual(room.used_words, ["enter"])
+
+        # The same word is offered to the next player, but it is already taken.
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.word_ends_at = None
+        room.save(update_fields=["word", "syllables", "word_ends_at"])
+        guest.refresh_from_db()
+
+        message, points, changed, _resume = game_logic.submit_room_answer(
+            room, guest, "enter", room.round
+        )
+        self.assertEqual((message, points, changed), ("Already used that word", 0, False))
+        room.refresh_from_db()
+        self.assertEqual(room.used_words, ["enter"])
+        self.assertEqual(room.turn_index, 1)
 
 
 class MultiWebSocketTests(TransactionTestCase):

@@ -23,21 +23,6 @@ check_conn = sqlite3.connect(
 )
 
 
-# Retrieve starting-word syllables
-def get_start_syllables(word: str) -> list[str] | None:
-    """Lookup in start.db (15.4k starting words)."""
-
-    cur = start_conn.cursor()
-
-    cur.execute(
-        "SELECT syllables FROM lexicon WHERE word = ?",
-        (word.strip().lower(),)
-    )
-
-    row = cur.fetchone()
-
-    return row[0].split(";") if row else None
-
 # The starting lexicon is small enough to keep in memory. Drawing from it avoids
 # ORDER BY RANDOM(), which scanned the table on every single word.
 _start_pool: list[tuple[str, str]] | None = None
@@ -70,11 +55,6 @@ def draw_words(count: int) -> list[tuple[str, list[str]]]:
         picked = random.sample(pool, count)
     return [(word, syllables.split(";")) for word, syllables in picked]
 
-
-def get_random_start_word() -> tuple[str, list[str]] | None:
-    """Retrieve a random starting word and its syllables from the in-memory lexicon."""
-    word, syllables = draw_words(1)[0]
-    return word, syllables
 
 # Retrieve validation-word syllables
 def get_check_syllables(word: str) -> list[str] | None:

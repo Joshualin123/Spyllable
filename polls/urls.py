@@ -1,10 +1,8 @@
 from django.urls import path
 
-from . import session_views, views
+from . import session_views
 
 urlpatterns = [
-    path("get-word", views.get_word),
-    path("check-word", views.check_word),
     path("single/", session_views.create_single),
     path("single/<uuid:session_id>/", session_views.single_state),
     path("single/<uuid:session_id>/start/", session_views.start_single),

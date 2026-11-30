@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import random
 import secrets
 import string
 from datetime import timedelta
@@ -10,12 +9,7 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 
-from .database import (
-    draw_words,
-    get_check_syllables,
-    get_start_syllables,
-    get_random_start_word
-)
+from .database import draw_words, get_check_syllables
 
 MAX_PLAYERS_PER_ROOM = 8
 ROOM_CODE_LENGTH = 6
@@ -29,10 +23,8 @@ CLIENT_TIMER_SKEW_SECONDS = 2.5
 ARM_GRACE_SECONDS = 3
 # Loading a word is not play time, so the game clock gives that wait back.
 MAX_GAME_PAUSE_SECONDS = 3.0
-
-
-def random_word() -> tuple[str, list[str]] | None:
-    return get_random_start_word()
+# A game that never repeats a word is harder, so every word pays a little more.
+NO_REUSE_MULTIPLIER = 1.3
 
 
 def _stored_queue(raw) -> list[list]:
@@ -67,6 +59,37 @@ def take_next_word(queue) -> tuple[str, list[str], list]:
 def opening_word() -> tuple[str, list[str], list]:
     """The first word of a game, plus the batch that follows it."""
     return take_next_word([])
+
+
+def submitted_words(raw) -> list[str]:
+    """The answers already accepted in this game, in submission order."""
+    if not isinstance(raw, list):
+        return []
+    return [word for word in raw if isinstance(word, str) and word]
+
+
+def _reuse_allowed(settings) -> bool:
+    """Answers may repeat unless the game was created with no-reuse on."""
+    return _as_bool(settings.get("reuse_words"), True)
+
+
+def _already_submitted(used_words, word: str) -> bool:
+    """True when this answer was already accepted earlier in the game."""
+    submitted = (word or "").strip().lower()
+    if not submitted:
+        return False
+    return submitted in {played.lower() for played in submitted_words(used_words)}
+
+
+def _remember_word(used_words, word: str) -> list[str]:
+    return [*submitted_words(used_words), (word or "").strip()]
+
+
+def _award(points: int, settings) -> int:
+    """Apply the no-reuse score boost to an already validated word."""
+    if points <= 0 or _reuse_allowed(settings):
+        return points
+    return int(points * NO_REUSE_MULTIPLIER + 0.5)
 
 
 def _pause_seconds(dealt_at, now) -> float:
@@ -143,6 +166,7 @@ def read_settings(data: dict, *, include_reset: bool) -> dict:
         "word_seconds": _clamped_int(data.get("word_seconds"), 5, 1, 10),
         "game_seconds": _clamped_int(data.get("game_seconds"), 60, 1, 180),
         "highlight_last": _as_bool(data.get("highlight_last"), True),
+        "reuse_words": _as_bool(data.get("reuse_words"), True),
     }
     if include_reset:
         settings["show_reset"] = _as_bool(data.get("show_reset"), True)
@@ -164,6 +188,7 @@ def _room_settings(room) -> dict:
     settings.setdefault("word_seconds", 5)
     settings.setdefault("game_seconds", 60)
     settings.setdefault("highlight_last", True)
+    settings.setdefault("reuse_words", True)
     settings.setdefault("mode", "vs")
     settings.setdefault("lives", 3)
     settings["mode"] = "coop" if settings["mode"] == "coop" else "vs"
@@ -235,6 +260,7 @@ def serialize_single(session, now=None) -> dict:
         "syllables": session.syllables,
         "last_syllable": session.syllables[-1],
         "round": session.round,
+        "used_words": submitted_words(session.used_words),
         "points": session.points,
         "score_per_minute": _rate(session.points, elapsed),
         "final_score_per_minute": final_rate,
@@ -259,7 +285,15 @@ def _advance_single_word(session, now) -> None:
 
 
 def _single_word_fields() -> list[str]:
-    return ["word", "syllables", "word_queue", "round", "word_dealt_at", "word_ends_at"]
+    return [
+        "word",
+        "syllables",
+        "word_queue",
+        "round",
+        "used_words",
+        "word_dealt_at",
+        "word_ends_at",
+    ]
 
 
 def _single_word_expired(session, now) -> bool:
@@ -401,11 +435,25 @@ def answer_single(session, submitted_word: str, held_remaining=None) -> tuple[st
             session.refresh_from_db()
             return message, 0, False, resume
 
-        locked.points += points
+        no_reuse = not _reuse_allowed(locked.settings)
+        if no_reuse and _already_submitted(locked.used_words, submitted_word):
+            # A repeat is not a valid answer here, but it is not a mistake in
+            # reading the syllable either, so the word and its clock stay put.
+            resume = _reconcile_remaining(server_remaining, held_remaining, cap)
+            locked.word_ends_at = timezone.now() + timedelta(seconds=resume)
+            locked.save(update_fields=["word_ends_at"])
+            session.refresh_from_db()
+            return "Already used that word", 0, False, resume
+
+        if no_reuse:
+            # Only no-reuse games keep the list; it is what rejects a repeat.
+            locked.used_words = _remember_word(locked.used_words, submitted_word)
+        awarded = _award(points, locked.settings)
+        locked.points += awarded
         _advance_single_word(locked, timezone.now())
         locked.save(update_fields=["points", *_single_word_fields()])
         session.refresh_from_db()
-        return message, points, True, None
+        return message, awarded, True, None
 
 
 def timeout_single(session, expected_round) -> bool:
@@ -612,6 +660,7 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
         "syllables": room.syllables,
         "last_syllable": room.syllables[-1],
         "round": room.round,
+        "used_words": submitted_words(room.used_words),
         "turn_index": current_index,
         "current_turn": current_player.name if current_player else None,
         "is_your_turn": (
@@ -686,6 +735,7 @@ def restart_room(room) -> bool:
         locked.word_dealt_at = None
         locked.word_ends_at = None
         locked.word_queue = queue
+        locked.used_words = []
         locked.finished_at = None
         locked.save(
             update_fields=[
@@ -698,6 +748,7 @@ def restart_room(room) -> bool:
                 "winner",
                 "started_at",
                 "ends_at",
+                "used_words",
                 "word_dealt_at",
                 "word_ends_at",
                 "finished_at",
@@ -781,6 +832,7 @@ def _sync_room_turn(room, locked_room, player, locked_player) -> None:
     room.word = locked_room.word
     room.syllables = locked_room.syllables
     room.word_queue = locked_room.word_queue
+    room.used_words = locked_room.used_words
     room.round = locked_room.round
     room.turn_index = locked_room.turn_index
     room.word_dealt_at = locked_room.word_dealt_at
@@ -854,7 +906,21 @@ def submit_room_answer(
             room.word_ends_at = locked_room.word_ends_at
             return message, 0, False, resume
 
-        locked_player.points += points
+        room_settings = _room_settings(locked_room)
+        no_reuse = not _reuse_allowed(room_settings)
+        if no_reuse and _already_submitted(locked_room.used_words, submitted_word):
+            resume = _reconcile_remaining(server_remaining, held_remaining, cap)
+            locked_room.word_ends_at = timezone.now() + timedelta(seconds=resume)
+            locked_room.save(update_fields=["word_ends_at"])
+            room.word_ends_at = locked_room.word_ends_at
+            return "Already used that word", 0, False, resume
+
+        if no_reuse:
+            locked_room.used_words = _remember_word(
+                locked_room.used_words, submitted_word
+            )
+        awarded = _award(points, room_settings)
+        locked_player.points += awarded
         locked_player.last_answered_round = locked_room.round
         locked_player.save(update_fields=["points", "last_answered_round"])
 
@@ -868,6 +934,7 @@ def submit_room_answer(
                 "syllables",
                 "word_queue",
                 "round",
+                "used_words",
                 "turn_index",
                 "word_dealt_at",
                 "word_ends_at",
@@ -875,7 +942,7 @@ def submit_room_answer(
         )
 
         _sync_room_turn(room, locked_room, player, locked_player)
-        return message, points, True, None
+        return message, awarded, True, None
 
 
 def arm_room_timer(room, player, expected_round) -> bool:

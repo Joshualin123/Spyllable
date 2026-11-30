@@ -26,6 +26,8 @@ export interface SingleSettings {
   game_seconds: number;
   highlight_last: boolean;
   show_reset: boolean;
+  /** False means an answer cannot be submitted twice; those games score 1.3×. */
+  reuse_words?: boolean;
 }
 
 export type MultiMode = "coop" | "vs";
@@ -34,6 +36,7 @@ export interface MultiSettings {
   word_seconds: number;
   game_seconds: number;
   highlight_last: boolean;
+  reuse_words?: boolean;
   mode: MultiMode;
   lives: number;
 }
@@ -47,6 +50,8 @@ export interface SingleState {
   syllables: string[];
   last_syllable: string;
   round: number;
+  /** Answers already accepted, oldest first. Only filled for no-reuse games. */
+  used_words?: string[];
   points: number;
   score_per_minute: number;
   final_score_per_minute: number | null;
@@ -81,6 +86,8 @@ export interface MultiState {
   syllables: string[];
   last_syllable: string;
   round: number;
+  /** Answers already accepted, oldest first. Only filled for no-reuse games. */
+  used_words?: string[];
   turn_index: number;
   current_turn: string | null;
   is_your_turn: boolean;

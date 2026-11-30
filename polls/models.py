@@ -16,6 +16,8 @@ class SingleSession(models.Model):
     settings = models.JSONField(default=dict)
     word = models.CharField(max_length=100)
     syllables = models.JSONField(default=list)
+    # Answers already accepted, so a no-reuse game can reject them again.
+    used_words = models.JSONField(default=list, blank=True)
     points = models.PositiveIntegerField(default=0)
     round = models.PositiveIntegerField(default=0)
     status = models.CharField(
@@ -43,6 +45,7 @@ class Room(models.Model):
     settings = models.JSONField(default=dict)
     word = models.CharField(max_length=100)
     syllables = models.JSONField(default=list)
+    used_words = models.JSONField(default=list, blank=True)
     round = models.PositiveIntegerField(default=0)
     turn_index = models.PositiveSmallIntegerField(default=0)
     status = models.CharField(

@@ -38,6 +38,7 @@ export default function Game() {
   const [gameSeconds, setGameSeconds] = useState(60);
   const [highlightLast, setHighlightLast] = useState(true);
   const [showReset, setShowReset] = useState(true);
+  const [reuseWords, setReuseWords] = useState(true);
   const [multiMode, setMultiMode] = useState<MultiMode>("vs");
   const [lives, setLives] = useState(3);
 
@@ -70,7 +71,10 @@ export default function Game() {
   const wordModifier = 5 / wordSeconds;
   const highlightModifier = highlightLast ? 1 : 1.5;
   const resetModifier = showReset ? 1 : 1.1;
-  const totalModifier = wordModifier * highlightModifier * resetModifier;
+  // Never dealing the same word twice is harder, so those games pay 1.3×.
+  const reuseModifier = reuseWords ? 1 : 1.3;
+  const totalModifier =
+    wordModifier * highlightModifier * resetModifier * reuseModifier;
 
   async function playSolo() {
     setError("");
@@ -81,6 +85,7 @@ export default function Game() {
         game_seconds: gameSeconds,
         highlight_last: highlightLast,
         show_reset: showReset,
+        reuse_words: reuseWords,
       });
       navigatedAway.current = true;
       router.push(`/game/single/${id}`);
@@ -106,6 +111,7 @@ export default function Game() {
         word_seconds: wordSeconds,
         game_seconds: gameSeconds,
         highlight_last: highlightLast,
+        reuse_words: reuseWords,
         mode: multiMode,
         lives,
       });
@@ -254,6 +260,26 @@ export default function Game() {
           />
           <p className={styles.multiplierNote}>
             Score multiplier: <strong>{multiplier(resetModifier)}</strong>
+          </p>
+        </div>
+
+        <div className={styles.gameSettingChild}>
+          <label className={styles.checkLabel} htmlFor="reuse-words">
+            Allow repeated answers <small>(default on)</small>
+          </label>
+          <input
+            id="reuse-words"
+            type="checkbox"
+            checked={reuseWords}
+            onChange={(event) => setReuseWords(event.target.checked)}
+          />
+          <p className={styles.multiplierNote}>
+            Score multiplier: <strong>{multiplier(reuseModifier)}</strong>
+          </p>
+          <p className={styles.multiplierNote}>
+            {reuseWords
+              ? "The same answer can be submitted more than once."
+              : "Answers you already submitted are rejected and listed during play."}
           </p>
         </div>
 

@@ -12,6 +12,7 @@ import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
 import { GameRules } from "../../../components/GameRules";
+import { UsedWords } from "../../../components/UsedWords";
 import { WordDisplay } from "../../../components/WordDisplay";
 import {
   ApiError,
@@ -41,6 +42,8 @@ const FAST_POLL_MS = 2500;
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10_000;
 const MAX_BACKOFF_DOUBLINGS = 4;
+/** Longest the team clock may wait for the server's waiting-time give-back. */
+const TEAM_HOLD_LIMIT_MS = 5000;
 
 const CONNECTION_LABEL: Record<Connection, string> = {
   connected: "Connected",
@@ -58,8 +61,8 @@ interface Feedback {
 const NO_FEEDBACK: Feedback = { text: "", kind: "info" };
 
 type Hold =
-  | { kind: "timeout"; gameRemaining: number }
-  | { kind: "submit"; word: string; remaining: number; gameRemaining: number };
+  | { kind: "timeout" }
+  | { kind: "submit"; word: string; remaining: number };
 
 function messageFrom(error: unknown, fallback: string): string {
   if (error instanceof ApiError || error instanceof Error) return error.message;
@@ -140,6 +143,10 @@ export default function MultiGame() {
   const [now, setNow] = useState(() => Date.now());
   const [hold, setHold] = useState<Hold | null>(null);
   const [wordEndsAt, setWordEndsAt] = useState<number | null>(null);
+  // The co-op team clock while a word loads and is armed. The server gives the
+  // waiting time back when the word is armed, so holding the value from before
+  // the wait keeps the clock from dipping and then jumping back up.
+  const [teamClockHold, setTeamClockHold] = useState<number | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const stateRef = useRef<MultiState | null>(null);
@@ -153,6 +160,8 @@ export default function MultiGame() {
   const gameRemainingRef = useRef(0);
   const wordEndsAtRef = useRef<number | null>(null);
   const holdRef = useRef<Hold | null>(null);
+  const teamHoldRef = useRef<number | null>(null);
+  const teamHoldTimerRef = useRef<number | undefined>(undefined);
 
   const token = credentials?.token ?? null;
   const roomCode = state?.code ?? routeCode;
@@ -167,6 +176,31 @@ export default function MultiGame() {
   const status = state?.status;
   const mode = state?.mode ?? "vs";
   const maxLives = state?.settings.lives ?? 3;
+
+  const releaseTeamClockHold = useCallback(() => {
+    if (teamHoldTimerRef.current !== undefined) {
+      window.clearTimeout(teamHoldTimerRef.current);
+      teamHoldTimerRef.current = undefined;
+    }
+    if (teamHoldRef.current === null) return;
+    teamHoldRef.current = null;
+    setTeamClockHold(null);
+  }, []);
+
+  const startTeamClockHold = useCallback(() => {
+    if (teamHoldRef.current === null) {
+      teamHoldRef.current = gameRemainingRef.current;
+      setTeamClockHold(teamHoldRef.current);
+    }
+    if (teamHoldTimerRef.current !== undefined) {
+      window.clearTimeout(teamHoldTimerRef.current);
+    }
+    // Never leave the clock frozen if the arm broadcast never arrives.
+    teamHoldTimerRef.current = window.setTimeout(
+      releaseTeamClockHold,
+      TEAM_HOLD_LIMIT_MS,
+    );
+  }, [releaseTeamClockHold]);
 
   // Central state application keeps every transport (WS, REST, reconnect) in sync
   // and drops stale input and errors as soon as the turn or word changes.
@@ -193,9 +227,11 @@ export default function MultiGame() {
       setHold(null);
       setBusy(false);
     }
+    // The arm broadcast carries the given-back deadline, so the held clock can run again.
+    if (next.word_ends_at || next.status !== "active") releaseTeamClockHold();
     stateRef.current = next;
     setState(next);
-  }, []);
+  }, [releaseTeamClockHold]);
 
   const clearRoom = useCallback((code: string, message: string) => {
     clearRoomCredentials(code);
@@ -304,6 +340,8 @@ export default function MultiGame() {
                 setWordEndsAt(Date.now() + held.remaining * 1000);
                 holdRef.current = null;
                 setHold(null);
+                // The same word resumes, so there is no waiting time to give back.
+                releaseTeamClockHold();
               }
             }
             // Re-sync even after an error so clients cannot drift from the server.
@@ -317,6 +355,7 @@ export default function MultiGame() {
               const current = stateRef.current;
               holdRef.current = null;
               setHold(null);
+              releaseTeamClockHold();
               if (current?.word_ends_at) {
                 const remaining = secondsFromDeadline(
                   current.word_ends_at,
@@ -357,7 +396,7 @@ export default function MultiGame() {
       socket?.close();
       socketRef.current = null;
     };
-  }, [applyState, refreshState, roomCode, token]);
+  }, [applyState, refreshState, releaseTeamClockHold, roomCode, token]);
 
   // A slow safety poll plus faster fallback polling while the socket is down.
   useEffect(() => {
@@ -402,30 +441,33 @@ export default function MultiGame() {
       : state.settings.word_seconds;
     setWordEndsAt(Date.now() + Math.max(0, duration) * 1000);
 
-    if (!state.word_ends_at) {
-      const socket = socketRef.current;
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "arm", round: state.round }));
-      }
+    if (state.word_ends_at) return;
+
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      // Hold the team clock until the arm broadcast gives the waiting time back.
+      startTeamClockHold();
+      socket.send(JSON.stringify({ type: "arm", round: state.round }));
     }
-  }, [hold, state]);
+  }, [hold, startTeamClockHold, state]);
 
   useEffect(() => {
     if (!state?.is_your_turn || wordEndsAt == null || hold || status !== "active") return;
     const round = state.round;
     const delay = Math.max(0, wordEndsAt - Date.now());
     const timer = window.setTimeout(() => {
-      const nextHold: Hold = { kind: "timeout", gameRemaining: gameRemainingRef.current };
+      const nextHold: Hold = { kind: "timeout" };
       holdRef.current = nextHold;
       setHold(nextHold);
       setWordEndsAt(null);
+      startTeamClockHold();
       const socket = socketRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "timeout", round }));
       }
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [hold, state?.is_your_turn, state?.round, status, wordEndsAt]);
+  }, [hold, startTeamClockHold, state?.is_your_turn, state?.round, status, wordEndsAt]);
 
   useEffect(() => {
     if (state?.status === "active" && state.is_your_turn) {
@@ -436,6 +478,7 @@ export default function MultiGame() {
   useEffect(
     () => () => {
       if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
+      if (teamHoldTimerRef.current !== undefined) window.clearTimeout(teamHoldTimerRef.current);
     },
     [],
   );
@@ -523,15 +566,11 @@ export default function MultiGame() {
       wordEndsAtRef.current == null
         ? state.settings.word_seconds
         : Math.max(0, (wordEndsAtRef.current - Date.now()) / 1000);
-    const nextHold: Hold = {
-      kind: "submit",
-      word,
-      remaining,
-      gameRemaining: gameRemainingRef.current,
-    };
+    const nextHold: Hold = { kind: "submit", word, remaining };
     holdRef.current = nextHold;
     setHold(nextHold);
     setWordEndsAt(null);
+    startTeamClockHold();
     setFeedback({ text: word, kind: "success" });
     socket.send(
       JSON.stringify({ type: "submit", word, round: state.round, remaining_seconds: remaining }),
@@ -646,13 +685,14 @@ export default function MultiGame() {
     Math.max(0, (wordRemaining / Math.max(1, state.settings.word_seconds)) * 100),
   );
   // While a word loads, hold the co-op team clock where it stopped.
-  const teamRemaining = hold
-    ? hold.gameRemaining
-    : secondsFromDeadline(
-        state.ends_at,
-        state.remaining_seconds,
-        now - serverOffset,
-      );
+  const teamRemaining =
+    status === "active" && teamClockHold != null
+      ? teamClockHold
+      : secondsFromDeadline(
+          state.ends_at,
+          state.remaining_seconds,
+          now - serverOffset,
+        );
   const connectionLabel = CONNECTION_LABEL[connection];
   const roomHeader = (
     <header className={styles.multiHeader}>
@@ -849,6 +889,9 @@ export default function MultiGame() {
                 </li>
               ))}
             </ol>
+            {state.settings.reuse_words === false && (
+              <UsedWords words={state.used_words ?? []} />
+            )}
             <p className={styles.rulesNote}>
               {mode === "coop"
                 ? "A timeout passes the same word to the next player. No lives."

@@ -459,6 +459,9 @@
 
 .gameWordResetButton {
   box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
   min-height: 2.75rem;
   width: auto;
   max-width: 100%;
@@ -487,6 +490,26 @@
 
 .gameWordResetButton:active {
   transform: translateY(0);
+}
+
+/* Key-cap hint that Space also resets the word. */
+.resetWordKey {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.4rem;
+
+  border: 1px solid #fb718555;
+  border-bottom-width: 2px;
+  border-radius: 6px;
+
+  background: #2a1a29;
+  color: #fecdd3;
+
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
 }
 
 /* Smaller screens */
@@ -539,6 +562,176 @@
   grid-template-rows: auto;
   gap: 0.85rem;
   margin: 1rem 0;
+}
+
+/* Scrollbars follow the app palette instead of the browser default. */
+
+.menuSettings,
+.usedWordsList {
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent-color ) var(--main-bg-color);
+}
+
+.menuSettings::-webkit-scrollbar,
+.usedWordsList::-webkit-scrollbar {
+  width: 0.6rem;
+}
+
+.menuSettings::-webkit-scrollbar-track,
+.usedWordsList::-webkit-scrollbar-track {
+  background: var(--main-bg-color);
+  border-radius: 999px;
+}
+
+.menuSettings::-webkit-scrollbar-thumb,
+.usedWordsList::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 999px;
+}
+
+.menuSettings::-webkit-scrollbar-thumb:hover,
+.usedWordsList::-webkit-scrollbar-thumb:hover {
+  background: var(--accent-color);
+}
+
+/* Single-player board, with room for the used-words sidebar. The empty first
+   column keeps the board itself centred, so the timer and stats stay aligned. */
+
+/* The board sits below the timer and stats, so it gets its own flex line
+   instead of shrinking beside them on small screens. */
+
+.singleGame {
+  flex-wrap: wrap;
+}
+
+.singleLayout {
+  box-sizing: border-box;
+  width: min(96vw, 78rem);
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  align-items: start;
+  gap: 1rem;
+  margin-top: 5rem;
+}
+
+.singleLayout .gameMidContainer {
+  width: 100%;
+  max-width: 48rem;
+  margin-top: 0;
+}
+
+.singleLayoutWithWords {
+  grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr) minmax(10rem, 13rem);
+}
+
+.singleLayoutWithWords .gameMidContainer {
+  grid-column: 2;
+}
+
+.singleLayoutWithWords .usedWordsPanel {
+  grid-column: 3;
+}
+
+.usedWordsPanel {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 26rem;
+  padding: 1.25rem;
+  background: var(--panel-color);
+  border: 1px solid var(--border-color);
+  border-radius: 24px;
+  box-shadow: 0 24px 70px #00000055;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: center;
+}
+
+.usedWordsNote {
+  margin: 0;
+  color: var(--muted-color);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.usedWordsList {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 18rem;
+  margin: 0;
+  padding: 0 0.3rem 0 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  overflow-y: auto;
+}
+
+.usedWord {
+  padding: 0.4rem 0.7rem;
+  background: var(--main-bg-color);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  color: var(--text-color);
+  font-size: 0.85rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  /* Phones stack the single-player game: timer, stats, board, used words. */
+  .singleGame {
+    flex-direction: column;
+    padding: 5rem 0 1rem;
+  }
+
+  .singleGame .singleLayout {
+    flex: 0 0 auto;
+    width: 100%;
+    margin-top: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .singleLayoutWithWords {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .singleLayoutWithWords .gameMidContainer,
+  .singleLayoutWithWords .usedWordsPanel {
+    grid-column: 1;
+  }
+
+  .singleLayoutWithWords .usedWordsPanel {
+    max-height: 12rem;
+  }
+
+  .singleLayoutWithWords .usedWordsList {
+    max-height: 7rem;
+  }
+
+  /* The used-words panel stacks under the board here, so the stats join the
+     stack instead of floating over it. */
+  .singleGameWithWords {
+    flex-direction: column;
+    padding: 5rem 0 1.5rem;
+    overflow-y: auto;
+  }
+
+  .singleGameWithWords .gameStats {
+    position: static;
+    transform: none;
+    width: min(92vw, 44rem);
+  }
+
+  .singleGameWithWords .singleLayout {
+    flex: 0 0 auto;
+    width: min(96vw, 78rem);
+    margin-top: 0;
+  }
 }
 
 .menuTitle {

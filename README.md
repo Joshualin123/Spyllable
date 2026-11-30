@@ -10,18 +10,20 @@ A game where you chain words together by their last syllables. A random word is 
 
 Score is shown live as **points per minute** (points divided by elapsed playing time) and again as a final score/min when the game ends. The game-duration slider only sets how long solo and co-op games last; it does not change the score. Highlighting the final syllable is on by default; turning it off shows a 1.5× reference multiplier.
 
+Repeated answers are allowed by default. Turned off (`reuse_words: false`), a word that was already accepted earlier in that game is rejected and listed in a *Used words* panel, and every scored word pays 1.3× points. Starting words are never restricted, so one can still appear twice.
+
 ## Backend endpoints
 
 All endpoints are under `/polls/`:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `single/` | Create a single-player session from `{word_seconds, game_seconds, highlight_last, show_reset}` |
+| POST | `single/` | Create a single-player session from `{word_seconds, game_seconds, highlight_last, show_reset, reuse_words}` |
 | GET | `single/<id>/` | Read live session state |
 | POST | `single/<id>/start/` | Start the countdown/game |
 | POST | `single/<id>/answer/` | Submit `{word}` |
 | POST | `single/<id>/skip/` | Draw a new word |
-| POST | `multi/` | Create a room with `{name, word_seconds, game_seconds, highlight_last, mode, lives}` (`mode` is `coop` or `vs`) |
+| POST | `multi/` | Create a room with `{name, word_seconds, game_seconds, highlight_last, reuse_words, mode, lives}` (`mode` is `coop` or `vs`) |
 | POST | `multi/join/` | Join with `{code, name}` |
 | GET | `multi/<code>/` | Read room state |
 | POST | `multi/<code>/start/` | Host starts the game with `{token}` |

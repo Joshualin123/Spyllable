@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
+import { UsedWords } from "../../../components/UsedWords";
 import { WordDisplay } from "../../../components/WordDisplay";
 import {
   ApiError,
@@ -39,8 +40,8 @@ interface Feedback {
 const NO_FEEDBACK: Feedback = { text: "", kind: "info" };
 
 type Hold =
-  | { kind: "timeout"; gameRemaining: number }
-  | { kind: "submit"; word: string; remaining: number; gameRemaining: number };
+  | { kind: "timeout" }
+  | { kind: "submit"; word: string; remaining: number };
 
 /** Colour for each kind of feedback line. */
 const FEEDBACK_CLASS: Record<FeedbackKind, string> = {
@@ -67,6 +68,10 @@ export default function SingleGame() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [hold, setHold] = useState<Hold | null>(null);
+  // The game clock while a word loads and its clock is armed. The server gives
+  // the waiting time back once the word is armed, so the clock is held at the
+  // value from before the wait instead of dipping and then jumping back up.
+  const [gameClockHold, setGameClockHold] = useState<number | null>(null);
   // Local deadline for the word on screen. It starts only once that word is shown.
   const [wordEndsAt, setWordEndsAt] = useState<number | null>(null);
 
@@ -81,6 +86,8 @@ export default function SingleGame() {
   const [serverOffset, setServerOffset] = useState(0);
   // The visible game clock, kept for handlers that freeze it while a word loads.
   const gameRemainingRef = useRef(0);
+  // Latest reset handler, so the space-bar hotkey never calls a stale one.
+  const resetRef = useRef<() => void>(() => {});
 
   const status = state?.status;
 
@@ -232,16 +239,26 @@ export default function SingleGame() {
   }, [status]);
 
   // Start a full word clock only after this word is on screen, then tell the server.
+  // The game clock stays held until that call returns, because arming is what gives
+  // the waiting time back on the server; releasing it any earlier would show the
+  // clock dip during the wait and then jump back up.
   useEffect(() => {
     if (!id || !state || state.status !== "active" || hold) return;
     const key = `${state.round}:${state.word}`;
     if (clockKeyRef.current === key) return;
     clockKeyRef.current = key;
     setWordEndsAt(Date.now() + state.settings.word_seconds * 1000);
-    void armSingleWord(id, state.round).catch(() => {
-      // The visible clock still runs. The server has its own fallback if this is lost.
-    });
-  }, [hold, id, state]);
+    setGameClockHold((current) => current ?? gameRemainingRef.current);
+    void armSingleWord(id, state.round)
+      .then((next) => {
+        // A submission in flight is newer than this response.
+        if (!busyRef.current) applyServerState(next);
+      })
+      .catch(() => {
+        // The visible clock still runs. The server has its own fallback if this is lost.
+      })
+      .finally(() => setGameClockHold(null));
+  }, [applyServerState, hold, id, state]);
 
   const expireWord = useCallback(async () => {
     if (!id || expiringRef.current || busyRef.current) return;
@@ -251,12 +268,14 @@ export default function SingleGame() {
     markBusy(true);
     clockKeyRef.current = "";
     setWordEndsAt(null);
-    setHold({ kind: "timeout", gameRemaining: gameRemainingRef.current });
+    setGameClockHold(gameRemainingRef.current);
+    setHold({ kind: "timeout" });
     try {
       applyServerState(await timeoutSingleWord(id, round));
       report("Time's up", "info");
     } catch (cause) {
       report(messageFrom(cause, "Could not load the next word."), "error");
+      setGameClockHold(null);
     } finally {
       setHold(null);
       markBusy(false);
@@ -285,7 +304,8 @@ export default function SingleGame() {
 
     setInput("");
     setWordEndsAt(null);
-    setHold({ kind: "submit", word, remaining, gameRemaining: gameRemainingRef.current });
+    setGameClockHold(gameRemainingRef.current);
+    setHold({ kind: "submit", word, remaining });
     markBusy(true);
     try {
       const result = await submitSingleAnswer(id, word, remaining);
@@ -298,10 +318,12 @@ export default function SingleGame() {
         report(result.message, "error");
         const resume = result.resume_seconds > 0 ? result.resume_seconds : remaining;
         setWordEndsAt(Date.now() + resume * 1000);
+        setGameClockHold(null);
       }
     } catch (cause) {
       report(messageFrom(cause, "Could not submit your word."), "error");
       setWordEndsAt(Date.now() + remaining * 1000);
+      setGameClockHold(null);
     } finally {
       setHold(null);
       markBusy(false);
@@ -313,21 +335,46 @@ export default function SingleGame() {
     markBusy(true);
     clockKeyRef.current = "";
     setWordEndsAt(null);
-    setHold({ kind: "timeout", gameRemaining: gameRemainingRef.current });
+    setGameClockHold(gameRemainingRef.current);
+    setHold({ kind: "timeout" });
     try {
       applyServerState(await skipSingleWord(id, state.round));
       report("New word loaded.", "info");
     } catch (cause) {
       report(messageFrom(cause, "Could not load a new word."), "error");
+      setGameClockHold(null);
     } finally {
       setHold(null);
       markBusy(false);
     }
   }
 
+  useEffect(() => {
+    resetRef.current = () => void skip();
+  });
+
+  // Space resets the word, including while the answer is being typed: a space
+  // is never part of a valid answer. Focused buttons keep their own space key.
+  useEffect(() => {
+    if (status !== "active" || state?.settings.show_reset === false) return;
+
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.code !== "Space" || event.repeat) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("button, a, select, textarea, input[type=checkbox]")) return;
+      event.preventDefault();
+      resetRef.current();
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [state?.settings.show_reset, status]);
+
   async function playAgain() {
     if (!state || busy) return;
     markBusy(true);
+    setGameClockHold(null);
     try {
       const { id: nextId } = await createSingleGame(state.settings);
       router.push(`/game/single/${nextId}`);
@@ -356,13 +403,18 @@ export default function SingleGame() {
   }
 
   const finished = status === "finished";
-  const gameRemaining = hold
-    ? hold.gameRemaining
-    : secondsFromDeadline(
-        state.ends_at,
-        state.remaining_seconds,
-        now - serverOffset,
-      );
+  const reuseDisabled = state.settings.reuse_words === false;
+  const layoutClass = reuseDisabled
+    ? `${styles.singleLayout} ${styles.singleLayoutWithWords}`
+    : styles.singleLayout;
+  const gameRemaining =
+    status === "active" && gameClockHold != null
+      ? gameClockHold
+      : secondsFromDeadline(
+          state.ends_at,
+          state.remaining_seconds,
+          now - serverOffset,
+        );
   const wordRemaining =
     hold?.kind === "timeout"
       ? 0
@@ -380,7 +432,11 @@ export default function SingleGame() {
   );
 
   return (
-    <main className={styles.game}>
+    <main
+      className={`${styles.game} ${styles.singleGame} ${
+        reuseDisabled ? styles.singleGameWithWords : ""
+      }`}
+    >
       <button
         className={`${styles.menuBackButton} ${styles.cornerBackButton}`}
         onClick={() => router.push("/game")}
@@ -407,74 +463,89 @@ export default function SingleGame() {
         </div>
       </div>
 
-      <div className={styles.gameMidContainer}>
-        <p
-          className={`${styles.gameErrMsg} ${FEEDBACK_CLASS[feedback.kind]}`}
-          role="status"
-          aria-live="polite"
-        >
-          {feedback.text}
-        </p>
-
-        <div className={styles.wordStage}>
-          {hold?.kind === "submit" && (
-            <p className={styles.submittedChip} role="status" aria-live="polite">
-              Verifying “{hold.word}”…
-            </p>
-          )}
-
-          {hold?.kind === "timeout" ? (
-            <div className={styles.wordPending} role="status" aria-live="polite">
-              <span className={styles.loadingSpinner} aria-hidden="true" />
-              <span>Next word…</span>
-            </div>
-          ) : (
-            <WordDisplay
-              word={state.word}
-              lastSyllable={state.last_syllable}
-              highlight={state.settings.highlight_last}
-            />
-          )}
-        </div>
-
-        <div
-          className={styles.gameBarTrack}
-          role="progressbar"
-          aria-label="Time left for this word"
-          aria-valuemin={0}
-          aria-valuemax={state.settings.word_seconds}
-          aria-valuenow={Number(wordRemaining.toFixed(3))}
-        >
-          <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
-        </div>
-
-        <form className={styles.answerForm} onSubmit={(event) => void submitAnswer(event)}>
-          <label className={styles.visuallyHidden} htmlFor="single-answer">
-            Enter a word starting with the highlighted syllable
-          </label>
-          <input
-            ref={inputRef}
-            id="single-answer"
-            className={styles.gameNewWordContainer}
-            type="text"
-            autoComplete="off"
-            autoFocus
-            placeholder="Enter word here..."
-            value={input}
-            disabled={status !== "active" || busy || hold !== null}
-            onChange={(event) => setInput(event.target.value)}
-          />
-        </form>
-
-        {state.settings.show_reset && (
-          <button
-            className={styles.gameWordResetButton}
-            onClick={() => void skip()}
-            disabled={status !== "active" || busy || hold !== null}
+      <div className={layoutClass}>
+        <div className={styles.gameMidContainer}>
+          <p
+            className={`${styles.gameErrMsg} ${FEEDBACK_CLASS[feedback.kind]}`}
+            role="status"
+            aria-live="polite"
           >
-            Reset Word
-          </button>
-        )}
+            {feedback.text}
+          </p>
+
+          <div className={styles.wordStage}>
+            {hold?.kind === "submit" && (
+              <p className={styles.submittedChip} role="status" aria-live="polite">
+                Verifying “{hold.word}”…
+              </p>
+            )}
+
+            {hold?.kind === "timeout" ? (
+              <div className={styles.wordPending} role="status" aria-live="polite">
+                <span className={styles.loadingSpinner} aria-hidden="true" />
+                <span>Next word…</span>
+              </div>
+            ) : (
+              <WordDisplay
+                word={state.word}
+                lastSyllable={state.last_syllable}
+                highlight={state.settings.highlight_last}
+              />
+            )}
+          </div>
+
+          <div
+            className={styles.gameBarTrack}
+            role="progressbar"
+            aria-label="Time left for this word"
+            aria-valuemin={0}
+            aria-valuemax={state.settings.word_seconds}
+            aria-valuenow={Number(wordRemaining.toFixed(3))}
+          >
+            <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
+          </div>
+
+          <form className={styles.answerForm} onSubmit={(event) => void submitAnswer(event)}>
+            <label className={styles.visuallyHidden} htmlFor="single-answer">
+              Enter a word starting with the highlighted syllable
+            </label>
+            <input
+              ref={inputRef}
+              id="single-answer"
+              className={styles.gameNewWordContainer}
+              type="text"
+              autoComplete="off"
+              autoFocus
+              placeholder="Enter word here..."
+              value={input}
+              // Read-only instead of disabled while a word loads: disabling a
+              // focused field makes phones close the on-screen keyboard.
+              disabled={status !== "active"}
+              readOnly={busy || hold !== null}
+              onChange={(event) => setInput(event.target.value)}
+            />
+          </form>
+
+          {state.settings.show_reset && (
+            <button
+              className={styles.gameWordResetButton}
+              onClick={() => void skip()}
+              // Do not take focus from the answer field, or the phone keyboard closes.
+              onMouseDown={(event) => event.preventDefault()}
+              disabled={status !== "active" || busy || hold !== null}
+              aria-keyshortcuts="Space"
+              title="Reset the word (Space)"
+            >
+              Reset Word
+              <kbd className={styles.resetWordKey} aria-hidden="true">
+                Space
+              </kbd>
+            </button>
+          )}
+        </div>
+        <aside className={styles.usedWordsPanel} aria-label="Words already used">
+          <UsedWords words={state.used_words ?? []} />
+        </aside>
       </div>
 
       {status === "waiting" &&
