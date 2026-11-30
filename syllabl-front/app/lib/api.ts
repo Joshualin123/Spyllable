@@ -52,8 +52,12 @@ export interface SingleState {
   final_score_per_minute: number | null;
   remaining_seconds: number;
   word_remaining_seconds: number;
+  /** False while the next word is on screen but its clock has not started. */
+  word_timer_running?: boolean;
   ends_at: string | null;
   word_ends_at: string | null;
+  /** Server clock at the moment this payload was built. */
+  server_now?: string;
 }
 
 export interface MultiPlayer {
@@ -83,8 +87,10 @@ export interface MultiState {
   team_points: number;
   remaining_seconds: number;
   word_remaining_seconds: number;
+  word_timer_running?: boolean;
   ends_at: string | null;
   word_ends_at: string | null;
+  server_now?: string;
   players: MultiPlayer[];
   winner: string | null;
 }
@@ -101,7 +107,13 @@ export interface RoomCredentials {
 
 export type SingleAnswerResult =
   | { ok: true; message: string; points: number; state: SingleState }
-  | { ok: false; message: string; points: number };
+  | {
+      ok: false;
+      message: string;
+      points: number;
+      resume_seconds: number;
+      state: SingleState | null;
+    };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -210,14 +222,26 @@ export function startSingleGame(id: string): Promise<SingleState> {
 export async function submitSingleAnswer(
   id: string,
   word: string,
+  remainingSeconds?: number,
 ): Promise<SingleAnswerResult> {
   const { response, body } = await request(
     `polls/single/${encodeURIComponent(id)}/answer/`,
-    jsonRequest("POST", { word }),
+    jsonRequest("POST", {
+      word,
+      remaining_seconds: remainingSeconds,
+    }),
   );
 
   if (!response.ok) {
-    return { ok: false, message: errorMessage(body, "That word is not valid."), points: 0 };
+    const resume = isRecord(body) && typeof body.resume_seconds === "number" ? body.resume_seconds : 0;
+    const state = isRecord(body) && isRecord(body.state) ? (body.state as unknown as SingleState) : null;
+    return {
+      ok: false,
+      message: errorMessage(body, "That word is not valid."),
+      points: 0,
+      resume_seconds: resume,
+      state,
+    };
   }
 
   if (!isRecord(body) || !isRecord(body.state)) {
@@ -232,10 +256,27 @@ export async function submitSingleAnswer(
   };
 }
 
-export function skipSingleWord(id: string): Promise<SingleState> {
-  return apiFetch<SingleState>(`polls/single/${encodeURIComponent(id)}/skip/`, {
-    method: "POST",
-  });
+export function skipSingleWord(id: string, round: number): Promise<SingleState> {
+  return apiFetch<SingleState>(
+    `polls/single/${encodeURIComponent(id)}/skip/`,
+    jsonRequest("POST", { round }),
+  );
+}
+
+/** Start the word clock at the moment the word is actually on screen. */
+export function armSingleWord(id: string, round: number, seconds?: number): Promise<SingleState> {
+  return apiFetch<SingleState>(
+    `polls/single/${encodeURIComponent(id)}/arm/`,
+    jsonRequest("POST", { round, seconds }),
+  );
+}
+
+/** Ask for the next word because the on-screen clock reached zero. */
+export function timeoutSingleWord(id: string, round: number): Promise<SingleState> {
+  return apiFetch<SingleState>(
+    `polls/single/${encodeURIComponent(id)}/timeout/`,
+    jsonRequest("POST", { round }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +387,14 @@ export function clearRoomCredentials(code: string): void {
   } catch {
     // Nothing to do if storage is unavailable.
   }
+}
+
+/** How far the local clock is ahead of the server clock, including one-way delay. */
+export function serverClockOffset(serverNow: string | null | undefined, receivedAt = Date.now()): number {
+  if (!serverNow) return 0;
+  const parsed = Date.parse(serverNow);
+  if (!Number.isFinite(parsed)) return 0;
+  return receivedAt - parsed;
 }
 
 /** Convert a server deadline into a local countdown in seconds. */

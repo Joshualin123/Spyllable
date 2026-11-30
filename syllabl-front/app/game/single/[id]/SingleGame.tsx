@@ -1,22 +1,53 @@
 "use client";
 
-import { useCallback, useEffect, useState, useRef, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
+import { WordDisplay } from "../../../components/WordDisplay";
 import {
   ApiError,
+  armSingleWord,
   createSingleGame,
   formatScore,
   getSingleState,
   secondsFromDeadline,
+  serverClockOffset,
   skipSingleWord,
   startSingleGame,
   submitSingleAnswer,
+  timeoutSingleWord,
   type SingleState,
 } from "../../../lib/api";
 
+/** Seconds the pre-game countdown runs before the server starts the game. */
+const COUNTDOWN_SECONDS = 3;
+/** How often the countdown is redrawn while it runs. */
+const COUNTDOWN_TICK_MS = 50;
+/** Longest wait between state refreshes. */
+const POLL_INTERVAL_MS = 250;
+/** Slack added after a deadline so the server has surely moved on. */
+const DEADLINE_SLACK_MS = 20;
+
 type FeedbackKind = "info" | "error" | "success";
+
+interface Feedback {
+  text: string;
+  kind: FeedbackKind;
+}
+
+const NO_FEEDBACK: Feedback = { text: "", kind: "info" };
+
+type Hold =
+  | { kind: "timeout"; gameRemaining: number }
+  | { kind: "submit"; word: string; remaining: number; gameRemaining: number };
+
+/** Colour for each kind of feedback line. */
+const FEEDBACK_CLASS: Record<FeedbackKind, string> = {
+  error: styles.feedbackError,
+  success: styles.feedbackSuccess,
+  info: styles.feedbackInfo,
+};
 
 function messageFrom(error: unknown, fallback: string): string {
   if (error instanceof ApiError || error instanceof Error) return error.message;
@@ -31,21 +62,44 @@ export default function SingleGame() {
   const [state, setState] = useState<SingleState | null>(null);
   const [loadError, setLoadError] = useState("");
   const [input, setInput] = useState("");
-  const [feedback, setFeedback] = useState("");
-  const [feedbackKind, setFeedbackKind] = useState<FeedbackKind>("info");
-  const [countdown, setCountdown] = useState(3);
+  const [feedback, setFeedback] = useState<Feedback>(NO_FEEDBACK);
+  const [countdown, setCountdown] = useState(COUNTDOWN_SECONDS);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [hold, setHold] = useState<Hold | null>(null);
+  // Local deadline for the word on screen. It starts only once that word is shown.
+  const [wordEndsAt, setWordEndsAt] = useState<number | null>(null);
+
+  const busyRef = useRef(false);
+  const lastWordRef = useRef("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const clockKeyRef = useRef("");
+  const expiringRef = useRef(false);
+  const wordEndsAtRef = useRef<number | null>(null);
+  // Difference between this browser's clock and the server's, so the game
+  // clock can be drawn from the server's deadline during render.
+  const [serverOffset, setServerOffset] = useState(0);
+  // The visible game clock, kept for handlers that freeze it while a word loads.
+  const gameRemainingRef = useRef(0);
 
   const status = state?.status;
 
-  const report = useCallback((message: string, kind: FeedbackKind = "info") => {
-    setFeedback(message);
-    setFeedbackKind(kind);
+  const report = useCallback((text: string, kind: FeedbackKind = "info") => {
+    setFeedback({ text, kind });
   }, []);
 
-  //Autofocus input box
-  const inputRef = useRef<HTMLInputElement>(null);
+  // Keep the ref in step with the state, so timers never read a stale value.
+  const markBusy = useCallback((value: boolean) => {
+    busyRef.current = value;
+    setBusy(value);
+  }, []);
+
+  const applyServerState = useCallback((next: SingleState) => {
+    setServerOffset(serverClockOffset(next.server_now));
+    setState(next);
+  }, []);
+
+  // Autofocus the input whenever a word is ready to be answered.
   useEffect(() => {
     if (status === "active" && !busy) {
       inputRef.current?.focus();
@@ -58,7 +112,7 @@ export default function SingleGame() {
     let cancelled = false;
     void getSingleState(id)
       .then((initial) => {
-        if (!cancelled) setState(initial);
+        if (!cancelled) applyServerState(initial);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
@@ -71,7 +125,7 @@ export default function SingleGame() {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [applyServerState, id]);
 
   // Three-second countdown, then the server starts the game authoritatively.
   useEffect(() => {
@@ -82,7 +136,7 @@ export default function SingleGame() {
     const timer = window.setInterval(() => {
       if (cancelled) return;
 
-      const remaining = Math.max(0, 3 - (Date.now() - startedAt) / 1000);
+      const remaining = Math.max(0, COUNTDOWN_SECONDS - (Date.now() - startedAt) / 1000);
       setCountdown(Number(remaining.toFixed(1)));
 
       if (remaining > 0) return;
@@ -91,93 +145,195 @@ export default function SingleGame() {
       void startSingleGame(id)
         .then((next) => {
           if (!cancelled) {
-            setState(next);
+            applyServerState(next);
             report("");
           }
         })
         .catch((cause: unknown) => {
           if (!cancelled) setLoadError(messageFrom(cause, "Could not start the game."));
         });
-    }, 50);
+    }, COUNTDOWN_TICK_MS);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [id, status, loadError, report]);
+  }, [applyServerState, id, status, loadError, report]);
 
-  // Server-authoritative state while active.
+  // An error describes the word it was reported for, so a new word makes it obsolete.
+  const clearStaleError = useCallback((word: string) => {
+    if (word === lastWordRef.current) return;
+    lastWordRef.current = word;
+    setFeedback((current) => (current.kind === "error" ? NO_FEEDBACK : current));
+  }, []);
+
+  // Server-authoritative state while the game is active. The heartbeat is short,
+  // and it also shortens to the current word's remaining time, so an expired
+  // word is replaced right away instead of at the next heartbeat.
   useEffect(() => {
     if (!id || status !== "active") return;
     let cancelled = false;
-    const poll = async () => {
+    let timer: number | undefined;
+
+    function schedule(delayMs: number) {
+      timer = window.setTimeout(() => void poll(), Math.max(delayMs, DEADLINE_SLACK_MS));
+    }
+
+    async function poll() {
+      if (cancelled) return;
+
+      // Never race a submission: its response is newer than anything a poll sees.
+      if (busyRef.current) {
+        schedule(POLL_INTERVAL_MS);
+        return;
+      }
+
       try {
         const next = await getSingleState(id);
-        if (!cancelled) setState(next);
+        if (cancelled) return;
+        clearStaleError(next.word);
+        applyServerState(next);
+        const wordLeft = secondsFromDeadline(next.word_ends_at, next.word_remaining_seconds);
+        schedule(Math.min(POLL_INTERVAL_MS, wordLeft * 1000 + DEADLINE_SLACK_MS));
       } catch (cause) {
-        if (!cancelled && cause instanceof ApiError && cause.status === 404) {
+        if (cancelled) return;
+        if (cause instanceof ApiError && cause.status === 404) {
           setLoadError("This game session was not found. It may have expired.");
+          return;
         }
+        schedule(POLL_INTERVAL_MS);
       }
-    };
-    const timer = window.setInterval(() => void poll(), 250);
+    }
+
+    schedule(POLL_INTERVAL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [id, status]);
+  }, [applyServerState, clearStaleError, id, status]);
 
-  // Smooth per word countdown
+  useEffect(() => {
+    wordEndsAtRef.current = wordEndsAt;
+  }, [wordEndsAt]);
+
+  useEffect(() => {
+    gameRemainingRef.current = secondsFromDeadline(
+      state?.ends_at ?? null,
+      state?.remaining_seconds ?? 0,
+      Date.now() - serverOffset,
+    );
+  }, [now, serverOffset, state]);
+
+  // Smooth countdown for the game clock and the on-screen word clock.
   useEffect(() => {
     if (status !== "active") return;
     const timer = window.setInterval(() => setNow(Date.now()), 10);
     return () => window.clearInterval(timer);
   }, [status]);
 
+  // Start a full word clock only after this word is on screen, then tell the server.
+  useEffect(() => {
+    if (!id || !state || state.status !== "active" || hold) return;
+    const key = `${state.round}:${state.word}`;
+    if (clockKeyRef.current === key) return;
+    clockKeyRef.current = key;
+    setWordEndsAt(Date.now() + state.settings.word_seconds * 1000);
+    void armSingleWord(id, state.round).catch(() => {
+      // The visible clock still runs. The server has its own fallback if this is lost.
+    });
+  }, [hold, id, state]);
+
+  const expireWord = useCallback(async () => {
+    if (!id || expiringRef.current || busyRef.current) return;
+    const round = state?.round;
+    if (round == null) return;
+    expiringRef.current = true;
+    markBusy(true);
+    clockKeyRef.current = "";
+    setWordEndsAt(null);
+    setHold({ kind: "timeout", gameRemaining: gameRemainingRef.current });
+    try {
+      applyServerState(await timeoutSingleWord(id, round));
+      report("Time's up", "info");
+    } catch (cause) {
+      report(messageFrom(cause, "Could not load the next word."), "error");
+    } finally {
+      setHold(null);
+      markBusy(false);
+      expiringRef.current = false;
+    }
+  }, [applyServerState, id, markBusy, report, state?.round]);
+
+  useEffect(() => {
+    if (status !== "active" || wordEndsAt == null || hold) return;
+    const delay = Math.max(0, wordEndsAt - Date.now());
+    const timer = window.setTimeout(() => {
+      void expireWord();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [expireWord, hold, status, wordEndsAt]);
+
   async function submitAnswer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const word = input.trim();
-    if (!word || !id || status !== "active" || busy) return;
+    if (!word || !id || !state || status !== "active" || busy || hold) return;
 
-    setBusy(true);
+    const remaining =
+      wordEndsAtRef.current == null
+        ? state.settings.word_seconds
+        : Math.max(0, (wordEndsAtRef.current - Date.now()) / 1000);
+
+    setInput("");
+    setWordEndsAt(null);
+    setHold({ kind: "submit", word, remaining, gameRemaining: gameRemainingRef.current });
+    markBusy(true);
     try {
-      const result = await submitSingleAnswer(id, word);
-      setInput("");
+      const result = await submitSingleAnswer(id, word, remaining);
       if (result.ok) {
-        setState(result.state);
-        report(result.message || "Valid", "success");
+        clockKeyRef.current = "";
+        applyServerState(result.state);
+        if (result.points > 0) report(result.message || "Valid", "success");
+        else report(result.message || "Time's up", "info");
       } else {
         report(result.message, "error");
+        const resume = result.resume_seconds > 0 ? result.resume_seconds : remaining;
+        setWordEndsAt(Date.now() + resume * 1000);
       }
     } catch (cause) {
       report(messageFrom(cause, "Could not submit your word."), "error");
+      setWordEndsAt(Date.now() + remaining * 1000);
     } finally {
-      setBusy(false);
+      setHold(null);
+      markBusy(false);
     }
   }
 
   async function skip() {
-    if (!id || status !== "active" || busy) return;
-    setBusy(true);
+    if (!id || !state || status !== "active" || busy || hold) return;
+    markBusy(true);
+    clockKeyRef.current = "";
+    setWordEndsAt(null);
+    setHold({ kind: "timeout", gameRemaining: gameRemainingRef.current });
     try {
-      setState(await skipSingleWord(id));
+      applyServerState(await skipSingleWord(id, state.round));
       report("New word loaded.", "info");
     } catch (cause) {
       report(messageFrom(cause, "Could not load a new word."), "error");
     } finally {
-      setBusy(false);
+      setHold(null);
+      markBusy(false);
     }
   }
 
   async function playAgain() {
     if (!state || busy) return;
-    setBusy(true);
+    markBusy(true);
     try {
       const { id: nextId } = await createSingleGame(state.settings);
       router.push(`/game/single/${nextId}`);
     } catch (cause) {
       report(messageFrom(cause, "Could not start another game."), "error");
-      setBusy(false);
+      markBusy(false);
     }
   }
 
@@ -200,8 +356,21 @@ export default function SingleGame() {
   }
 
   const finished = status === "finished";
-  const gameRemaining = secondsFromDeadline(state.ends_at, state.remaining_seconds, now);
-  const wordRemaining = secondsFromDeadline(state.word_ends_at, state.word_remaining_seconds, now);
+  const gameRemaining = hold
+    ? hold.gameRemaining
+    : secondsFromDeadline(
+        state.ends_at,
+        state.remaining_seconds,
+        now - serverOffset,
+      );
+  const wordRemaining =
+    hold?.kind === "timeout"
+      ? 0
+      : hold?.kind === "submit"
+        ? hold.remaining
+        : wordEndsAt == null
+          ? state.settings.word_seconds
+          : Math.max(0, (wordEndsAt - now) / 1000);
   const wordPercent = Math.min(
     100,
     Math.max(0, (wordRemaining / Math.max(1, state.settings.word_seconds)) * 100),
@@ -209,13 +378,6 @@ export default function SingleGame() {
   const liveScore = formatScore(
     finished ? state.final_score_per_minute ?? state.score_per_minute : state.score_per_minute,
   );
-  const last = state.last_syllable;
-  const splitAt = state.word.length - last.length;
-  const canHighlight =
-    state.settings.highlight_last &&
-    last.length > 0 &&
-    splitAt >= 0 &&
-    state.word.slice(splitAt).toLowerCase() === last.toLowerCase();
 
   return (
     <main className={styles.game}>
@@ -247,27 +409,31 @@ export default function SingleGame() {
 
       <div className={styles.gameMidContainer}>
         <p
-          className={`${styles.gameErrMsg} ${
-            feedbackKind === "error"
-              ? styles.feedbackError
-              : feedbackKind === "success"
-                ? styles.feedbackSuccess
-                : styles.feedbackInfo
-          }`}
+          className={`${styles.gameErrMsg} ${FEEDBACK_CLASS[feedback.kind]}`}
           role="status"
           aria-live="polite"
         >
-          {feedback}
+          {feedback.text}
         </p>
 
-        <div className={styles.gameOldWordContainer} aria-label={`Starting word: ${state.word}`}>
-          {canHighlight ? (
-            <>
-              {state.word.slice(0, splitAt)}
-              <span className={styles.highlightedSyllable}>{state.word.slice(splitAt)}</span>
-            </>
+        <div className={styles.wordStage}>
+          {hold?.kind === "submit" && (
+            <p className={styles.submittedChip} role="status" aria-live="polite">
+              Verifying “{hold.word}”…
+            </p>
+          )}
+
+          {hold?.kind === "timeout" ? (
+            <div className={styles.wordPending} role="status" aria-live="polite">
+              <span className={styles.loadingSpinner} aria-hidden="true" />
+              <span>Next word…</span>
+            </div>
           ) : (
-            state.word
+            <WordDisplay
+              word={state.word}
+              lastSyllable={state.last_syllable}
+              highlight={state.settings.highlight_last}
+            />
           )}
         </div>
 
@@ -295,7 +461,7 @@ export default function SingleGame() {
             autoFocus
             placeholder="Enter word here..."
             value={input}
-            disabled={status !== "active" || busy}
+            disabled={status !== "active" || busy || hold !== null}
             onChange={(event) => setInput(event.target.value)}
           />
         </form>
@@ -304,7 +470,7 @@ export default function SingleGame() {
           <button
             className={styles.gameWordResetButton}
             onClick={() => void skip()}
-            disabled={status !== "active" || busy}
+            disabled={status !== "active" || busy || hold !== null}
           >
             Reset Word
           </button>

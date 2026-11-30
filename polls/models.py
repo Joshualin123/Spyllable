@@ -25,6 +25,11 @@ class SingleSession(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
     word_ends_at = models.DateTimeField(null=True, blank=True)
+    # When the current word was dealt. The word clock stays stopped until the
+    # client confirms the word is on screen, and this bounds how long that can wait.
+    word_dealt_at = models.DateTimeField(null=True, blank=True)
+    # Upcoming words already drawn, so dealing the next one does not query SQLite.
+    word_queue = models.JSONField(default=list, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self) -> str:
@@ -48,6 +53,8 @@ class Room(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
     word_ends_at = models.DateTimeField(null=True, blank=True)
+    word_dealt_at = models.DateTimeField(null=True, blank=True)
+    word_queue = models.JSONField(default=list, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self) -> str:

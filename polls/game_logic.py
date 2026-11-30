@@ -11,6 +11,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .database import (
+    draw_words,
     get_check_syllables,
     get_start_syllables,
     get_random_start_word
@@ -18,10 +19,80 @@ from .database import (
 
 MAX_PLAYERS_PER_ROOM = 8
 ROOM_CODE_LENGTH = 6
+# Words kept ready so the next deal is a memory pop, not a database read.
+WORD_BATCH = 12
+QUEUE_REFILL_AT = 4
+# A client clock starts when the word is shown, which is slightly before the
+# server stamps the deadline. Timeouts within this window are still on time.
+CLIENT_TIMER_SKEW_SECONDS = 2.5
+# How long a dealt word may sit before its clock is armed.
+ARM_GRACE_SECONDS = 3
+# Loading a word is not play time, so the game clock gives that wait back.
+MAX_GAME_PAUSE_SECONDS = 3.0
 
 
 def random_word() -> tuple[str, list[str]] | None:
     return get_random_start_word()
+
+
+def _stored_queue(raw) -> list[list]:
+    queue: list[list] = []
+    if not isinstance(raw, list):
+        return queue
+    for item in raw:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], list)
+            and item[1]
+        ):
+            queue.append([item[0], list(item[1])])
+    return queue
+
+
+def take_next_word(queue) -> tuple[str, list[str], list]:
+    """Pop the next preloaded word, refilling the batch when it runs low."""
+    pending = _stored_queue(queue)
+    if not pending:
+        pending = [[word, syllables] for word, syllables in draw_words(WORD_BATCH)]
+    word, syllables = pending.pop(0)
+    if len(pending) < QUEUE_REFILL_AT:
+        pending.extend(
+            [[drawn, parts] for drawn, parts in draw_words(WORD_BATCH)]
+        )
+    return word, list(syllables), pending
+
+
+def opening_word() -> tuple[str, list[str], list]:
+    """The first word of a game, plus the batch that follows it."""
+    return take_next_word([])
+
+
+def _pause_seconds(dealt_at, now) -> float:
+    """How long the game clock should give back for waiting on a word."""
+    if dealt_at is None:
+        return 0.0
+    waited = (now - dealt_at).total_seconds()
+    return max(0.0, min(MAX_GAME_PAUSE_SECONDS, waited))
+
+
+def _reconcile_remaining(server_remaining: float, held, cap: float) -> float:
+    """Keep the countdown the player still had, ignoring time spent waiting."""
+    cap = float(cap)
+    server_remaining = max(0.0, min(cap, float(server_remaining)))
+    if held is None or held == "":
+        return server_remaining
+    try:
+        client_remaining = float(held)
+    except (TypeError, ValueError):
+        return server_remaining
+    client_remaining = max(0.0, min(cap, client_remaining))
+    # A client may only give back time it could actually have had, plus a
+    # little slack for the request that was already in flight.
+    if client_remaining <= server_remaining + CLIENT_TIMER_SKEW_SECONDS:
+        return client_remaining
+    return server_remaining
 
 def score_answer(syllables: list[str], submitted_word: str) -> tuple[str, int]:
     """Validate a word against the previous word's final syllable."""
@@ -140,11 +211,13 @@ def serialize_single(session, now=None) -> dict:
         end = session.finished_at or now
         elapsed = max(0.0, (end - session.started_at).total_seconds())
         remaining = _remaining(session.ends_at, now)
-        word_remaining = (
-            _remaining(session.word_ends_at, now)
-            if session.status == "active"
-            else 0.0
-        )
+        if session.status != "active":
+            word_remaining = 0.0
+        elif session.word_ends_at is None:
+            # The clock has not started. Show the full allowance, not zero.
+            word_remaining = float(settings["word_seconds"])
+        else:
+            word_remaining = _remaining(session.word_ends_at, now)
 
     final_rate = None
     if session.status == "finished":
@@ -167,15 +240,36 @@ def serialize_single(session, now=None) -> dict:
         "final_score_per_minute": final_rate,
         "remaining_seconds": remaining,
         "word_remaining_seconds": word_remaining,
+        "word_timer_running": session.status == "active" and session.word_ends_at is not None,
         "ends_at": _iso(session.ends_at),
         "word_ends_at": _iso(session.word_ends_at),
+        "server_now": _iso(now),
     }
 
 
 def _advance_single_word(session, now) -> None:
-    session.word, session.syllables = random_word()
+    """Deal the next preloaded word and leave its clock stopped."""
+    word, syllables, queue = take_next_word(session.word_queue)
+    session.word = word
+    session.syllables = syllables
+    session.word_queue = queue
     session.round += 1
-    session.word_ends_at = now + timedelta(seconds=session.settings["word_seconds"])
+    session.word_dealt_at = now
+    session.word_ends_at = None
+
+
+def _single_word_fields() -> list[str]:
+    return ["word", "syllables", "word_queue", "round", "word_dealt_at", "word_ends_at"]
+
+
+def _single_word_expired(session, now) -> bool:
+    """True when the armed clock is up, or the client never armed it."""
+    if session.word_ends_at is not None:
+        return now >= session.word_ends_at
+    if session.word_dealt_at is None:
+        return False
+    limit = float(session.settings["word_seconds"]) + ARM_GRACE_SECONDS
+    return (now - session.word_dealt_at).total_seconds() >= limit
 
 
 def start_single(session):
@@ -185,9 +279,11 @@ def start_single(session):
     session.status = "active"
     session.started_at = now
     session.ends_at = now + timedelta(seconds=session.settings["game_seconds"])
-    session.word_ends_at = now + timedelta(seconds=session.settings["word_seconds"])
+    # The word is already chosen. Its clock starts when the client shows it.
+    session.word_dealt_at = now
+    session.word_ends_at = None
     session.save(
-        update_fields=["status", "started_at", "ends_at", "word_ends_at"]
+        update_fields=["status", "started_at", "ends_at", "word_dealt_at", "word_ends_at"]
     )
     return True
 
@@ -198,39 +294,187 @@ def refresh_single(session, now=None) -> bool:
         return False
 
     now = now or timezone.now()
+    game_over = session.ends_at is not None and now >= session.ends_at
+    word_over = _single_word_expired(session, now)
+    if not game_over and not word_over:
+        return False
 
-    if session.ends_at is not None and now >= session.ends_at:
-        session.status = "finished"
-        session.finished_at = session.ends_at
-        session.save(update_fields=["status", "finished_at"])
-        return True
+    with transaction.atomic():
+        locked = type(session).objects.select_for_update().get(pk=session.pk)
+        if locked.status != "active":
+            session.refresh_from_db()
+            return False
 
-    if session.word_ends_at is not None and now >= session.word_ends_at:
-        _advance_single_word(session, now)
-        session.save(update_fields=["word", "syllables", "round", "word_ends_at"])
-        return True
+        now = timezone.now()
+        if locked.ends_at is not None and now >= locked.ends_at:
+            locked.status = "finished"
+            locked.finished_at = locked.ends_at
+            locked.save(update_fields=["status", "finished_at"])
+            session.refresh_from_db()
+            return True
+
+        if _single_word_expired(locked, now):
+            _advance_single_word(locked, now)
+            locked.save(update_fields=_single_word_fields())
+            session.refresh_from_db()
+            return True
 
     return False
 
 
-def answer_single(session, submitted_word: str) -> tuple[str, int, bool]:
-    """Return (message, points earned, state changed)."""
-    if session.status != "active":
-        return "Game is not active", 0, False
+def arm_single(session, expected_round, seconds=None) -> bool:
+    """Start (or resume) the word clock now that the word is on screen."""
+    with transaction.atomic():
+        locked = type(session).objects.select_for_update().get(pk=session.pk)
+        if locked.status != "active":
+            session.refresh_from_db()
+            return False
+        try:
+            if int(expected_round) != locked.round:
+                session.refresh_from_db()
+                return False
+        except (TypeError, ValueError):
+            return False
 
-    message, points = score_answer(session.syllables, submitted_word)
-    if points == 0:
-        return message, 0, False
+        # A fresh word is armed once. Resuming after a rejected answer passes
+        # the time the player still had.
+        if locked.word_ends_at is not None and seconds is None:
+            session.refresh_from_db()
+            return True
 
-    session.points += points
-    _advance_single_word(session, timezone.now())
-    session.save(update_fields=["points", "word", "syllables", "round", "word_ends_at"])
-    return message, points, True
+        duration = float(locked.settings["word_seconds"])
+        if seconds is not None:
+            duration = _reconcile_remaining(duration, seconds, duration)
+            if duration <= 0:
+                duration = 0.05
+        now = timezone.now()
+        locked.word_ends_at = now + timedelta(seconds=duration)
+        fields = ["word_ends_at"]
+        if seconds is None and locked.ends_at is not None:
+            # The word clock only starts once the word is on screen, so the
+            # game clock should not lose the time spent getting there.
+            paused = _pause_seconds(locked.word_dealt_at, now)
+            if paused > 0:
+                locked.ends_at = locked.ends_at + timedelta(seconds=paused)
+                fields.append("ends_at")
+        locked.save(update_fields=fields)
+
+    session.refresh_from_db()
+    return True
 
 
-def skip_single_word(session) -> None:
-    _advance_single_word(session, timezone.now())
-    session.save(update_fields=["word", "syllables", "round", "word_ends_at"])
+def answer_single(session, submitted_word: str, held_remaining=None) -> tuple[str, int, bool, float | None]:
+    """Return (message, points earned, state changed, seconds to resume)."""
+    with transaction.atomic():
+        locked = type(session).objects.select_for_update().get(pk=session.pk)
+        now = timezone.now()
+        if locked.status != "active":
+            session.refresh_from_db()
+            return "Game is not active", 0, False, None
+
+        if locked.ends_at is not None and now >= locked.ends_at:
+            locked.status = "finished"
+            locked.finished_at = locked.ends_at
+            locked.save(update_fields=["status", "finished_at"])
+            session.refresh_from_db()
+            return "Game is not active", 0, False, None
+
+        if _single_word_expired(locked, now):
+            _advance_single_word(locked, now)
+            locked.save(update_fields=_single_word_fields())
+            session.refresh_from_db()
+            return "Time's up", 0, True, None
+
+        cap = float(locked.settings["word_seconds"])
+        if locked.word_ends_at is None:
+            server_remaining = cap
+        else:
+            server_remaining = max(0.0, (locked.word_ends_at - now).total_seconds())
+
+        message, points = score_answer(locked.syllables, submitted_word)
+        if points == 0:
+            resume = _reconcile_remaining(server_remaining, held_remaining, cap)
+            # Put back the time the player still had. The request itself
+            # must not shorten the next attempt at this same word.
+            locked.word_ends_at = timezone.now() + timedelta(seconds=resume)
+            locked.save(update_fields=["word_ends_at"])
+            session.refresh_from_db()
+            return message, 0, False, resume
+
+        locked.points += points
+        _advance_single_word(locked, timezone.now())
+        locked.save(update_fields=["points", *_single_word_fields()])
+        session.refresh_from_db()
+        return message, points, True, None
+
+
+def timeout_single(session, expected_round) -> bool:
+    """Advance because the player's own word clock reached zero."""
+    with transaction.atomic():
+        locked = type(session).objects.select_for_update().get(pk=session.pk)
+        now = timezone.now()
+        if locked.status != "active":
+            session.refresh_from_db()
+            return False
+
+        if locked.ends_at is not None and now >= locked.ends_at:
+            locked.status = "finished"
+            locked.finished_at = locked.ends_at
+            locked.save(update_fields=["status", "finished_at"])
+            session.refresh_from_db()
+            return True
+
+        try:
+            if int(expected_round) != locked.round:
+                session.refresh_from_db()
+                return False
+        except (TypeError, ValueError):
+            session.refresh_from_db()
+            return False
+
+        if locked.word_ends_at is not None:
+            remaining = (locked.word_ends_at - now).total_seconds()
+            if remaining > CLIENT_TIMER_SKEW_SECONDS:
+                session.refresh_from_db()
+                return False
+
+        _advance_single_word(locked, now)
+        locked.save(update_fields=_single_word_fields())
+
+    session.refresh_from_db()
+    return True
+
+
+def skip_single_word(session, expected_round=None) -> bool:
+    """Deal another word immediately. The new word's clock stays stopped."""
+    with transaction.atomic():
+        locked = type(session).objects.select_for_update().get(pk=session.pk)
+        now = timezone.now()
+        if locked.status != "active":
+            session.refresh_from_db()
+            return False
+
+        if locked.ends_at is not None and now >= locked.ends_at:
+            locked.status = "finished"
+            locked.finished_at = locked.ends_at
+            locked.save(update_fields=["status", "finished_at"])
+            session.refresh_from_db()
+            return False
+
+        if expected_round is not None:
+            try:
+                if int(expected_round) != locked.round:
+                    session.refresh_from_db()
+                    return False
+            except (TypeError, ValueError):
+                session.refresh_from_db()
+                return False
+
+        _advance_single_word(locked, now)
+        locked.save(update_fields=_single_word_fields())
+
+    session.refresh_from_db()
+    return True
 
 
 def generate_room_code() -> str:
@@ -290,9 +534,24 @@ def _advance_turn_index(room, players, current_index: int) -> int:
 
 
 def _advance_room_word(room, now) -> None:
-    room.word, room.syllables = random_word()
+    """Deal the next preloaded word and leave its clock stopped."""
+    word, syllables, queue = take_next_word(room.word_queue)
+    room.word = word
+    room.syllables = syllables
+    room.word_queue = queue
     room.round += 1
-    room.word_ends_at = now + timedelta(seconds=_room_settings(room)["word_seconds"])
+    room.word_dealt_at = now
+    room.word_ends_at = None
+
+
+def _room_word_expired(room, now) -> bool:
+    """True when the shared word clock is up, or nobody armed it in time."""
+    if room.word_ends_at is not None:
+        return now >= room.word_ends_at
+    if room.status != "active" or room.word_dealt_at is None:
+        return False
+    limit = float(_room_settings(room)["word_seconds"]) + ARM_GRACE_SECONDS
+    return (now - room.word_dealt_at).total_seconds() >= limit
 
 
 def serialize_room(room, token: str | None = None, now=None) -> dict:
@@ -308,9 +567,12 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
         end = room.finished_at or now
         elapsed = max(0.0, (end - room.started_at).total_seconds())
         remaining = _remaining(room.ends_at, now) if room.ends_at is not None else 0.0
-        word_remaining = (
-            _remaining(room.word_ends_at, now) if room.status == "active" else 0.0
-        )
+        if room.status != "active":
+            word_remaining = 0.0
+        elif room.word_ends_at is None:
+            word_remaining = float(settings["word_seconds"])
+        else:
+            word_remaining = _remaining(room.word_ends_at, now)
 
     all_players = _ordered_room_players(room)
     current_player, current_index = _current_turn(room, all_players)
@@ -358,8 +620,10 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
         "team_points": sum(player.points for player in all_players),
         "remaining_seconds": remaining,
         "word_remaining_seconds": word_remaining,
+        "word_timer_running": room.status == "active" and room.word_ends_at is not None,
         "ends_at": _iso(room.ends_at),
         "word_ends_at": _iso(room.word_ends_at),
+        "server_now": _iso(now),
         "players": players,
         "winner": room.winner or None,
     }
@@ -379,13 +643,17 @@ def start_room(room) -> bool:
         if settings["mode"] == "coop"
         else None
     )
-    room.word_ends_at = now + timedelta(seconds=settings["word_seconds"])
+    # The opening word is already chosen. Its clock starts when the
+    # current player confirms it is on screen.
+    room.word_dealt_at = now
+    room.word_ends_at = None
     room.save(
         update_fields=[
             "status",
             "started_at",
             "turn_index",
             "ends_at",
+            "word_dealt_at",
             "word_ends_at",
         ]
     )
@@ -401,7 +669,7 @@ def _finish_room(room, now, winner: str = "") -> None:
 
 def restart_room(room) -> bool:
     """Reset a finished room so everyone can play again in the same room."""
-    word, syllables = random_word()
+    word, syllables, queue = opening_word()
     with transaction.atomic():
         locked = type(room).objects.select_for_update().get(pk=room.pk)
         if locked.status != "finished":
@@ -415,18 +683,22 @@ def restart_room(room) -> bool:
         locked.winner = ""
         locked.started_at = None
         locked.ends_at = None
+        locked.word_dealt_at = None
         locked.word_ends_at = None
+        locked.word_queue = queue
         locked.finished_at = None
         locked.save(
             update_fields=[
                 "status",
                 "word",
                 "syllables",
+                "word_queue",
                 "round",
                 "turn_index",
                 "winner",
                 "started_at",
                 "ends_at",
+                "word_dealt_at",
                 "word_ends_at",
                 "finished_at",
             ]
@@ -451,12 +723,13 @@ def refresh_room(room, now=None) -> bool:
         _finish_room(room, room.ends_at, "Team")
         return True
 
-    if room.word_ends_at is None or now < room.word_ends_at:
+    if not _room_word_expired(room, now):
         return False
 
     with transaction.atomic():
         locked = type(room).objects.select_for_update().get(pk=room.pk)
-        if locked.status != "active" or now < locked.word_ends_at:
+        now = timezone.now()
+        if locked.status != "active" or not _room_word_expired(locked, now):
             return False
 
         players = list(locked.players.select_for_update().order_by("joined_at", "id"))
@@ -466,12 +739,12 @@ def refresh_room(room, now=None) -> bool:
             _finish_room(locked, now)
         elif mode == "coop":
             # Co-op has no lives. A missed word simply passes the same word on.
+            # The next player's clock starts when that word is on their screen.
             locked.round += 1
             locked.turn_index = _advance_turn_index(locked, players, current_index)
-            locked.word_ends_at = now + timedelta(
-                seconds=_room_settings(locked)["word_seconds"]
-            )
-            locked.save(update_fields=["round", "turn_index", "word_ends_at"])
+            locked.word_dealt_at = now
+            locked.word_ends_at = None
+            locked.save(update_fields=["round", "turn_index", "word_dealt_at", "word_ends_at"])
         else:
             # VS: only the player whose turn timed out loses a life. The same
             # word is passed to the next living player.
@@ -485,10 +758,9 @@ def refresh_room(room, now=None) -> bool:
             else:
                 locked.round += 1
                 locked.turn_index = _advance_turn_index(locked, players, current_index)
-                locked.word_ends_at = now + timedelta(
-                    seconds=_room_settings(locked)["word_seconds"]
-                )
-                locked.save(update_fields=["round", "turn_index", "word_ends_at"])
+                locked.word_dealt_at = now
+                locked.word_ends_at = None
+                locked.save(update_fields=["round", "turn_index", "word_dealt_at", "word_ends_at"])
 
         # Keep the caller's instance in sync with the locked database values.
         room.status = locked.status
@@ -496,33 +768,62 @@ def refresh_room(room, now=None) -> bool:
         room.winner = locked.winner
         room.word = locked.word
         room.syllables = locked.syllables
+        room.word_queue = locked.word_queue
         room.round = locked.round
         room.turn_index = locked.turn_index
+        room.word_dealt_at = locked.word_dealt_at
         room.word_ends_at = locked.word_ends_at
 
     return True
 
 
+def _sync_room_turn(room, locked_room, player, locked_player) -> None:
+    room.word = locked_room.word
+    room.syllables = locked_room.syllables
+    room.word_queue = locked_room.word_queue
+    room.round = locked_room.round
+    room.turn_index = locked_room.turn_index
+    room.word_dealt_at = locked_room.word_dealt_at
+    room.word_ends_at = locked_room.word_ends_at
+    room.status = locked_room.status
+    room.finished_at = locked_room.finished_at
+    room.winner = locked_room.winner
+    player.points = locked_player.points
+    player.last_answered_round = locked_player.last_answered_round
+
+
 def submit_room_answer(
-    room, player, submitted_word: str, expected_round: object = None
-) -> tuple[str, int, bool]:
-    """Score the current player's answer and pass the turn on."""
+    room, player, submitted_word: str, expected_round: object = None, held_remaining=None
+) -> tuple[str, int, bool, float | None]:
+    """Score the current player's answer and pass the turn on.
+
+    The fourth value is the word time to put back when the answer is rejected.
+    """
     with transaction.atomic():
         locked_room = type(room).objects.select_for_update().get(pk=room.pk)
         locked_player = type(player).objects.select_for_update().get(pk=player.pk)
+        now = timezone.now()
 
         if locked_room.status != "active":
-            return "Game is not active", 0, False
+            return "Game is not active", 0, False, None
+
+        if _room_mode(locked_room) == "coop" and locked_room.ends_at is not None and now >= locked_room.ends_at:
+            _finish_room(locked_room, locked_room.ends_at, "Team")
+            _sync_room_turn(room, locked_room, player, locked_player)
+            return "Game is not active", 0, True, None
 
         if _room_mode(locked_room) == "vs" and locked_player.lives <= 0:
-            return "You are out of lives", 0, False
+            return "You are out of lives", 0, False, None
+
+        if _room_word_expired(locked_room, now):
+            return "Time's up", 0, False, None
 
         if expected_round is not None:
             try:
                 if int(expected_round) != locked_room.round:
-                    return "The word changed, try again", 0, False
+                    return "The word changed, try again", 0, False, None
             except (TypeError, ValueError):
-                return "Invalid word round", 0, False
+                return "Invalid word round", 0, False, None
 
         players = list(
             locked_room.players.select_for_update().order_by("joined_at", "id")
@@ -533,11 +834,25 @@ def submit_room_answer(
                 f"Wait for {current_player.name}'s turn" if current_player else "No turn available",
                 0,
                 False,
+                None,
             )
+
+        cap = float(_room_settings(locked_room)["word_seconds"])
+        timer_running = locked_room.word_ends_at is not None
+        if timer_running:
+            server_remaining = max(0.0, (locked_room.word_ends_at - now).total_seconds())
+        else:
+            server_remaining = cap
 
         message, points = score_answer(locked_room.syllables, submitted_word)
         if points == 0:
-            return message, 0, False
+            resume = _reconcile_remaining(server_remaining, held_remaining, cap)
+            # Put the remaining time back after validation. A later "arm"
+            # must not restart the clock from the full duration.
+            locked_room.word_ends_at = timezone.now() + timedelta(seconds=resume)
+            locked_room.save(update_fields=["word_ends_at"])
+            room.word_ends_at = locked_room.word_ends_at
+            return message, 0, False, resume
 
         locked_player.points += points
         locked_player.last_answered_round = locked_room.round
@@ -551,19 +866,91 @@ def submit_room_answer(
             update_fields=[
                 "word",
                 "syllables",
+                "word_queue",
                 "round",
                 "turn_index",
+                "word_dealt_at",
                 "word_ends_at",
             ]
         )
 
-        # Keep the caller's instances in sync with the locked database values.
-        room.word = locked_room.word
-        room.syllables = locked_room.syllables
-        room.round = locked_room.round
-        room.turn_index = locked_room.turn_index
-        room.word_ends_at = locked_room.word_ends_at
-        player.points = locked_player.points
-        player.last_answered_round = locked_player.last_answered_round
+        _sync_room_turn(room, locked_room, player, locked_player)
+        return message, points, True, None
 
-        return message, points, True
+
+def arm_room_timer(room, player, expected_round) -> bool:
+    """Start the shared word clock for the player whose turn it is."""
+    with transaction.atomic():
+        locked_room = type(room).objects.select_for_update().get(pk=room.pk)
+        locked_player = type(player).objects.select_for_update().get(pk=player.pk)
+        if locked_room.status != "active":
+            room.refresh_from_db()
+            return False
+        try:
+            if int(expected_round) != locked_room.round:
+                room.refresh_from_db()
+                return False
+        except (TypeError, ValueError):
+            room.refresh_from_db()
+            return False
+
+        players = list(locked_room.players.all())
+        current_player, _index = _current_turn(locked_room, players)
+        if current_player is None or current_player.pk != locked_player.pk:
+            room.refresh_from_db()
+            return False
+        if locked_room.word_ends_at is not None:
+            room.word_ends_at = locked_room.word_ends_at
+            return True
+
+        duration = float(_room_settings(locked_room)["word_seconds"])
+        now = timezone.now()
+        locked_room.word_ends_at = now + timedelta(seconds=duration)
+        fields = ["word_ends_at"]
+        if locked_room.ends_at is not None:
+            # Co-op's team clock waits for the word too, like each word clock.
+            paused = _pause_seconds(locked_room.word_dealt_at, now)
+            if paused > 0:
+                locked_room.ends_at = locked_room.ends_at + timedelta(seconds=paused)
+                fields.append("ends_at")
+        locked_room.save(update_fields=fields)
+        room.word_ends_at = locked_room.word_ends_at
+        room.ends_at = locked_room.ends_at
+        return True
+
+
+def timeout_room(room, player, expected_round) -> bool:
+    """Apply a timeout requested by the player who can see the clock at zero."""
+    with transaction.atomic():
+        locked_room = type(room).objects.select_for_update().get(pk=room.pk)
+        if locked_room.status != "active":
+            room.refresh_from_db()
+            return False
+        try:
+            if int(expected_round) != locked_room.round:
+                # Already moved on. The caller should broadcast the current state.
+                room.refresh_from_db()
+                return True
+        except (TypeError, ValueError):
+            room.refresh_from_db()
+            return False
+
+        now = timezone.now()
+        if locked_room.word_ends_at is not None:
+            remaining = (locked_room.word_ends_at - now).total_seconds()
+            if remaining > CLIENT_TIMER_SKEW_SECONDS:
+                room.refresh_from_db()
+                return False
+
+        players = list(locked_room.players.select_for_update().order_by("joined_at", "id"))
+        current_player, _index = _current_turn(locked_room, players)
+        if current_player is None or current_player.pk != player.pk:
+            room.refresh_from_db()
+            return False
+
+        # The clock is done. Reuse the same life / turn rules as a natural expiry.
+        locked_room.word_ends_at = now
+        locked_room.save(update_fields=["word_ends_at"])
+
+    room.word_ends_at = now
+    return refresh_room(room, timezone.now())

@@ -22,6 +22,12 @@ _tickers: dict[str, asyncio.Task] = {}
 _tickers_lock = asyncio.Lock()
 _connection_counts: dict[tuple[str, str], int] = {}
 
+# The room is re-checked at most this often; the wait shortens to the current
+# word's deadline so an expired word is noticed as soon as it expires.
+WAITING_TICK_SECONDS = 1.0
+ACTIVE_TICK_SECONDS = 0.25
+MIN_TICK_SECONDS = 0.01
+
 
 def _group_name(code: str) -> str:
     return room_group_name(code)
@@ -51,22 +57,23 @@ def _refresh_and_serialize(code: str):
     return changed or before != (room.status, room.round), state
 
 
-def _submit_answer(code: str, token: str, word: str, round_value):
+def _submit_answer(code: str, token: str, word: str, round_value, held=None):
     room = Room.objects.filter(code=code).first()
     player = RoomPlayer.objects.filter(room__code=code, token=token).first()
     if room is None or player is None:
         return {"error": "Room or player not found"}
 
+    before_round = room.round
     game_logic.refresh_room(room)
     player = RoomPlayer.objects.get(pk=player.pk)
-    message, points, changed = game_logic.submit_room_answer(
-        room, player, word, round_value
+    message, points, changed, _resume = game_logic.submit_room_answer(
+        room, player, word, round_value, held
     )
     return {
         "error": None,
         "message": message,
         "points": points,
-        "changed": changed,
+        "changed": changed or room.round != before_round or room.status != "active",
         "state": game_logic.serialize_room(room, token),
     }
 
@@ -83,10 +90,48 @@ def _restart_room(code: str, token: str):
     return {"error": None, "state": game_logic.serialize_room(room, token)}
 
 
+def _arm_timer(code: str, token: str, round_value):
+    room = Room.objects.filter(code=code).first()
+    player = RoomPlayer.objects.filter(room__code=code, token=token).first()
+    if room is None or player is None:
+        return None
+    game_logic.arm_room_timer(room, player, round_value)
+    room.refresh_from_db()
+    return game_logic.serialize_room(room, token)
+
+
+def _timeout_turn(code: str, token: str, round_value):
+    room = Room.objects.filter(code=code).first()
+    player = RoomPlayer.objects.filter(room__code=code, token=token).first()
+    if room is None or player is None:
+        return {"error": "Room or player not found", "state": None}
+    applied = game_logic.timeout_room(room, player, round_value)
+    room.refresh_from_db()
+    return {
+        "error": None if applied else "The word clock is still running",
+        "state": game_logic.serialize_room(room, token),
+        "changed": applied,
+    }
+
+
+def _tick_delay(state: dict) -> float:
+    """How long to wait before checking the room again."""
+    if state["status"] == "waiting":
+        return WAITING_TICK_SECONDS
+
+    # Wake when the word ends, so the next word (or turn) is broadcast right
+    # away instead of at the following full tick.
+    if state.get("word_ends_at"):
+        remaining = state["word_remaining_seconds"] + 0.01
+        return max(MIN_TICK_SECONDS, min(ACTIVE_TICK_SECONDS, remaining))
+
+    return ACTIVE_TICK_SECONDS
+
+
 async def _tick_room(code: str) -> None:
     """Apply room timers even when no one is typing, and broadcast changes."""
 
-    print(f"Ticker started: {code}")
+    logger.debug("Ticker started for %s", code)
 
     try:
         while True:
@@ -103,13 +148,13 @@ async def _tick_room(code: str) -> None:
             if state["status"] == "finished":
                 break
 
-            await asyncio.sleep(1.0 if state["status"] == "waiting" else 0.25)
+            await asyncio.sleep(_tick_delay(state))
     except asyncio.CancelledError:
         raise
     except Exception:
         logger.exception("Multiplayer room ticker failed for %s", code)
     finally:
-        print(f"Ticker stopped: {code}")
+        logger.debug("Ticker stopped for %s", code)
         _tickers.pop(code, None)
 
 
@@ -208,6 +253,29 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
             await _ensure_ticker(self.code)
             return
 
+        if message_type == "arm":
+            state = await database_sync_to_async(_arm_timer)(
+                self.code, self.token, payload.get("round")
+            )
+            if state is not None:
+                await self.channel_layer.group_send(
+                    self.group_name, {"type": "room.state", "state": state}
+                )
+            return
+
+        if message_type == "timeout":
+            result = await database_sync_to_async(_timeout_turn)(
+                self.code, self.token, payload.get("round")
+            )
+            if result.get("error") and not result.get("changed"):
+                await self._send_error(result["error"])
+                return
+            if result.get("state") is not None:
+                await self.channel_layer.group_send(
+                    self.group_name, {"type": "room.state", "state": result["state"]}
+                )
+            return
+
         if message_type != "submit":
             await self._send_error("Unknown message type")
             return
@@ -217,6 +285,7 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
             self.token,
             str(payload.get("word") or ""),
             payload.get("round"),
+            payload.get("remaining_seconds"),
         )
 
         if result.get("error"):

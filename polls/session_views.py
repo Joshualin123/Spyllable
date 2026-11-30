@@ -46,9 +46,9 @@ def create_single(request):
         return JsonResponse({"error": "Invalid JSON body"}, status=400)
 
     settings = game_logic.read_settings(data, include_reset=True)
-    word, syllables = game_logic.random_word()
+    word, syllables, queue = game_logic.opening_word()
     session = SingleSession.objects.create(
-        settings=settings, word=word, syllables=syllables
+        settings=settings, word=word, syllables=syllables, word_queue=queue
     )
     return JsonResponse({"id": str(session.id)}, status=201)
 
@@ -88,19 +88,21 @@ def answer_single(request, session_id):
     if data is None:
         return JsonResponse({"message": "Invalid JSON body", "points": 0}, status=400)
 
-    game_logic.refresh_single(session)
-    message, points, _ = game_logic.answer_single(
-        session, data.get("word", data.get("input_word", ""))
+    message, points, changed, resume = game_logic.answer_single(
+        session,
+        data.get("word", data.get("input_word", "")),
+        data.get("remaining_seconds"),
     )
-    status = 200 if points > 0 else 400
-    return JsonResponse(
-        {
-            "message": message,
-            "points": points,
-            "state": game_logic.serialize_single(session),
-        },
-        status=status,
-    )
+    # A correct answer and an already-expired word both move the game forward.
+    status = 200 if points > 0 or changed else 400
+    payload = {
+        "message": message,
+        "points": points,
+        "state": game_logic.serialize_single(session),
+    }
+    if resume is not None:
+        payload["resume_seconds"] = round(resume, 3)
+    return JsonResponse(payload, status=status)
 
 
 @csrf_exempt
@@ -110,11 +112,37 @@ def skip_single(request, session_id):
     if session is None:
         return JsonResponse({"error": "Session not found"}, status=404)
 
-    game_logic.refresh_single(session)
+    data = _json_body(request) or {}
+    if session.status != "active":
+        game_logic.refresh_single(session)
     if session.status != "active":
         return JsonResponse({"error": "Game is not active"}, status=409)
 
-    game_logic.skip_single_word(session)
+    game_logic.skip_single_word(session, data.get("round"))
+    return JsonResponse(game_logic.serialize_single(session))
+
+
+@csrf_exempt
+@require_POST
+def arm_single(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    data = _json_body(request) or {}
+    game_logic.arm_single(session, data.get("round"), data.get("seconds"))
+    return JsonResponse(game_logic.serialize_single(session))
+
+
+@csrf_exempt
+@require_POST
+def timeout_single(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    data = _json_body(request) or {}
+    game_logic.timeout_single(session, data.get("round"))
     return JsonResponse(game_logic.serialize_single(session))
 
 
@@ -135,12 +163,16 @@ def create_multi(request):
         return JsonResponse({"error": "A player name is required"}, status=400)
 
     settings = game_logic.read_multi_settings(data)
-    word, syllables = game_logic.random_word()
+    word, syllables, queue = game_logic.opening_word()
 
     with transaction.atomic():
         code = game_logic.generate_room_code()
         room = Room.objects.create(
-            code=code, settings=settings, word=word, syllables=syllables
+            code=code,
+            settings=settings,
+            word=word,
+            syllables=syllables,
+            word_queue=queue,
         )
         token = game_logic.generate_player_token()
         RoomPlayer.objects.create(

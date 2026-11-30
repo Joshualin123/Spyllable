@@ -69,6 +69,41 @@ class SingleSessionTests(TestCase):
         self.assertEqual(finished["status"], "finished")
         self.assertEqual(finished["final_score_per_minute"], 5.0)
 
+    def test_next_word_clock_starts_only_when_armed_and_words_are_preloaded(self):
+        created = post_json(self.client, "/polls/single/", {"word_seconds": 5, "game_seconds": 60})
+        session_id = created.json()["id"]
+        session = SingleSession.objects.get(pk=session_id)
+        self.assertGreaterEqual(len(session.word_queue), 1)
+
+        started = self.client.post(f"/polls/single/{session_id}/start/")
+        self.assertEqual(started.status_code, 200)
+        self.assertIsNone(started.json()["word_ends_at"])
+        self.assertFalse(started.json()["word_timer_running"])
+        self.assertEqual(started.json()["word_remaining_seconds"], 5)
+
+        armed = post_json(self.client, f"/polls/single/{session_id}/arm/", {"round": 0})
+        self.assertIsNotNone(armed.json()["word_ends_at"])
+        self.assertGreater(armed.json()["word_remaining_seconds"], 4)
+
+        session.word = "ingredient"
+        session.syllables = ["in", "gre", "di", "ent"]
+        session.save(update_fields=["word", "syllables"])
+        rejected = post_json(
+            self.client,
+            f"/polls/single/{session_id}/answer/",
+            {"word": "banana", "remaining_seconds": 4.5},
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertGreater(rejected.json()["resume_seconds"], 4)
+        self.assertEqual(rejected.json()["state"]["word"], "ingredient")
+
+        accepted = post_json(
+            self.client, f"/polls/single/{session_id}/answer/", {"word": "enter"}
+        )
+        self.assertEqual(accepted.status_code, 200)
+        self.assertIsNone(accepted.json()["state"]["word_ends_at"])
+        self.assertNotEqual(accepted.json()["state"]["word"], "ingredient")
+
 
 class MultiRoomTests(TestCase):
     def setUp(self):
@@ -165,14 +200,14 @@ class MultiRoomTests(TestCase):
         guest = RoomPlayer.objects.get(token=self.guest_token)
 
         # Only the current player may answer.
-        message, points, changed = game_logic.submit_room_answer(
+        message, points, changed, _resume = game_logic.submit_room_answer(
             room, guest, "enter", room.round
         )
         self.assertEqual((points, changed), (0, False))
         self.assertIn("Host", message)
 
         # A wrong word is just an error. It never costs a life or ends the turn.
-        message, points, changed = game_logic.submit_room_answer(
+        message, points, changed, _resume = game_logic.submit_room_answer(
             room, host, "banana", room.round
         )
         self.assertEqual((points, changed), (0, False))
@@ -181,7 +216,7 @@ class MultiRoomTests(TestCase):
         self.assertEqual(host.lives, 3)
 
         # A valid answer advances the word and passes the turn.
-        message, points, changed = game_logic.submit_room_answer(
+        message, points, changed, _resume = game_logic.submit_room_answer(
             room, host, "enter", room.round
         )
         self.assertEqual((message, points, changed), ("Valid", 5, True))

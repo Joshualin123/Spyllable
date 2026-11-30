@@ -12,6 +12,7 @@ import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
 import { GameRules } from "../../../components/GameRules";
+import { WordDisplay } from "../../../components/WordDisplay";
 import {
   ApiError,
   clearRoomCredentials,
@@ -23,6 +24,7 @@ import {
   parseMultiMessage,
   saveRoomCredentials,
   secondsFromDeadline,
+  serverClockOffset,
   startMultiRoom,
   type MultiPlayer,
   type MultiState,
@@ -30,6 +32,34 @@ import {
 } from "../../../lib/api";
 
 type Connection = "connecting" | "connected" | "reconnecting";
+
+/** How often room state is re-fetched over HTTP while the socket is healthy. */
+const SLOW_POLL_MS = 8000;
+/** Fallback polling while the socket is down. */
+const FAST_POLL_MS = 2500;
+/** Reconnect backoff: doubles per attempt, up to a cap. */
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 10_000;
+const MAX_BACKOFF_DOUBLINGS = 4;
+
+const CONNECTION_LABEL: Record<Connection, string> = {
+  connected: "Connected",
+  reconnecting: "Reconnecting…",
+  connecting: "Connecting…",
+};
+
+type FeedbackKind = "info" | "success" | "error";
+
+interface Feedback {
+  text: string;
+  kind: FeedbackKind;
+}
+
+const NO_FEEDBACK: Feedback = { text: "", kind: "info" };
+
+type Hold =
+  | { kind: "timeout"; gameRemaining: number }
+  | { kind: "submit"; word: string; remaining: number; gameRemaining: number };
 
 function messageFrom(error: unknown, fallback: string): string {
   if (error instanceof ApiError || error instanceof Error) return error.message;
@@ -77,27 +107,15 @@ function PlayerRow({
   );
 }
 
-function SharedWord({ state }: { state: MultiState }) {
-  const last = state.last_syllable;
-  const splitAt = state.word.length - last.length;
-  const canHighlight =
-    state.settings.highlight_last &&
-    last.length > 0 &&
-    splitAt >= 0 &&
-    state.word.slice(splitAt).toLowerCase() === last.toLowerCase();
+function turnLabelFor(state: MultiState): string {
+  if (state.is_your_turn) return "Your turn";
+  if (state.current_turn) return `${state.current_turn}'s turn`;
+  return "Waiting for the next turn";
+}
 
-  return (
-    <div className={styles.gameOldWordContainer} aria-label={`Starting word: ${state.word}`}>
-      {canHighlight ? (
-        <>
-          {state.word.slice(0, splitAt)}
-          <span className={styles.highlightedSyllable}>{state.word.slice(splitAt)}</span>
-        </>
-      ) : (
-        state.word
-      )}
-    </div>
-  );
+function reconnectDelay(attempt: number): number {
+  const doublings = Math.min(attempt, MAX_BACKOFF_DOUBLINGS);
+  return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** doublings);
 }
 
 export default function MultiGame() {
@@ -115,16 +133,26 @@ export default function MultiGame() {
   const [joining, setJoining] = useState(false);
 
   const [connection, setConnection] = useState<Connection>("connecting");
-  const [feedback, setFeedback] = useState("");
+  const [feedback, setFeedback] = useState<Feedback>(NO_FEEDBACK);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [hold, setHold] = useState<Hold | null>(null);
+  const [wordEndsAt, setWordEndsAt] = useState<number | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const stateRef = useRef<MultiState | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const offsetRef = useRef(0);
+  const clockKeyRef = useRef("");
+  // Same offset as offsetRef, kept in state so render can draw the clocks.
+  const [serverOffset, setServerOffset] = useState(0);
+  // The visible team clock, kept for handlers that freeze it while a word loads.
+  const gameRemainingRef = useRef(0);
+  const wordEndsAtRef = useRef<number | null>(null);
+  const holdRef = useRef<Hold | null>(null);
 
   const token = credentials?.token ?? null;
   const roomCode = state?.code ?? routeCode;
@@ -141,16 +169,29 @@ export default function MultiGame() {
   const maxLives = state?.settings.lives ?? 3;
 
   // Central state application keeps every transport (WS, REST, reconnect) in sync
-  // and clears stale input as soon as the turn or word changes.
+  // and drops stale input and errors as soon as the turn or word changes.
   const applyState = useCallback((next: MultiState) => {
     const previous = stateRef.current;
+    const offset = serverClockOffset(next.server_now);
+    offsetRef.current = offset;
+    setServerOffset(offset);
+    if (previous && previous.word !== next.word) {
+      // An error describes the word it was reported for; a new word makes it obsolete.
+      setFeedback((current) => (current.kind === "error" ? NO_FEEDBACK : current));
+    }
     const changedTurn =
       !previous ||
       previous.status !== next.status ||
       previous.round !== next.round ||
+      previous.word !== next.word ||
       previous.current_turn !== next.current_turn;
     if (changedTurn) {
       setInput("");
+      clockKeyRef.current = "";
+      setWordEndsAt(null);
+      holdRef.current = null;
+      setHold(null);
+      setBusy(false);
     }
     stateRef.current = next;
     setState(next);
@@ -242,21 +283,50 @@ export default function MultiGame() {
         }
         const message = parseMultiMessage(parsed);
         if (!message) return;
-        if (message.type === "state") {
-          applyState(message.state);
-          if (message.state.status !== "active") {
-            setBusy(false);
-            setInput("");
+
+        switch (message.type) {
+          case "state":
+            applyState(message.state);
+            if (message.state.status !== "active") {
+              setBusy(false);
+              setInput("");
+            }
+            return;
+          case "answer_result": {
+            const earned = message.points > 0;
+            setFeedback({
+              text: earned ? `${message.message} +${message.points} pts` : message.message,
+              kind: earned ? "success" : "error",
+            });
+            if (!earned) {
+              const held = holdRef.current;
+              if (held?.kind === "submit") {
+                setWordEndsAt(Date.now() + held.remaining * 1000);
+                holdRef.current = null;
+                setHold(null);
+              }
+            }
+            // Re-sync even after an error so clients cannot drift from the server.
+            void refreshState();
+            return;
           }
-        } else if (message.type === "answer_result") {
-          setFeedback(
-            message.points > 0 ? `${message.message} +${message.points} pts` : message.message,
-          );
-          // Re-sync even after an error so clients cannot drift from the server.
-          void refreshState();
-        } else {
-          setFeedback(message.message);
-          setBusy(false);
+          case "error":
+            setFeedback({ text: message.message, kind: "error" });
+            setBusy(false);
+            if (holdRef.current?.kind === "timeout") {
+              const current = stateRef.current;
+              holdRef.current = null;
+              setHold(null);
+              if (current?.word_ends_at) {
+                const remaining = secondsFromDeadline(
+                  current.word_ends_at,
+                  current.word_remaining_seconds,
+                  Date.now() - offsetRef.current,
+                );
+                clockKeyRef.current = `${current.round}:${current.current_turn}:${current.word}`;
+                setWordEndsAt(Date.now() + remaining * 1000);
+              }
+            }
         }
       });
 
@@ -274,7 +344,7 @@ export default function MultiGame() {
 
     function scheduleReconnect() {
       if (disposed) return;
-      const delay = Math.min(10_000, 1_000 * 2 ** Math.min(attempt, 4));
+      const delay = reconnectDelay(attempt);
       attempt += 1;
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       reconnectTimer = window.setTimeout(connect, delay);
@@ -292,16 +362,70 @@ export default function MultiGame() {
   // A slow safety poll plus faster fallback polling while the socket is down.
   useEffect(() => {
     if (!token) return;
-    const delay = connection === "connected" ? 8000 : 2500;
+    const delay = connection === "connected" ? SLOW_POLL_MS : FAST_POLL_MS;
     const timer = window.setInterval(() => void refreshState(), delay);
     return () => window.clearInterval(timer);
   }, [connection, refreshState, token]);
+
+  useEffect(() => {
+    wordEndsAtRef.current = wordEndsAt;
+  }, [wordEndsAt]);
+
+  useEffect(() => {
+    gameRemainingRef.current = secondsFromDeadline(
+      state?.ends_at ?? null,
+      state?.remaining_seconds ?? 0,
+      Date.now() - serverOffset,
+    );
+  }, [now, serverOffset, state]);
 
   useEffect(() => {
     if (status !== "active") return;
     const timer = window.setInterval(() => setNow(Date.now()), 10);
     return () => window.clearInterval(timer);
   }, [status]);
+
+  // The player whose turn it is starts a full clock when the word appears.
+  // Everyone else follows the shared server deadline.
+  useEffect(() => {
+    if (!state || state.status !== "active" || !state.is_your_turn || hold) return;
+    const key = `${state.round}:${state.current_turn}:${state.word}`;
+    if (clockKeyRef.current === key) return;
+    clockKeyRef.current = key;
+
+    const duration = state.word_ends_at
+      ? secondsFromDeadline(
+          state.word_ends_at,
+          state.word_remaining_seconds,
+          Date.now() - offsetRef.current,
+        )
+      : state.settings.word_seconds;
+    setWordEndsAt(Date.now() + Math.max(0, duration) * 1000);
+
+    if (!state.word_ends_at) {
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "arm", round: state.round }));
+      }
+    }
+  }, [hold, state]);
+
+  useEffect(() => {
+    if (!state?.is_your_turn || wordEndsAt == null || hold || status !== "active") return;
+    const round = state.round;
+    const delay = Math.max(0, wordEndsAt - Date.now());
+    const timer = window.setTimeout(() => {
+      const nextHold: Hold = { kind: "timeout", gameRemaining: gameRemainingRef.current };
+      holdRef.current = nextHold;
+      setHold(nextHold);
+      setWordEndsAt(null);
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "timeout", round }));
+      }
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [hold, state?.is_your_turn, state?.round, status, wordEndsAt]);
 
   useEffect(() => {
     if (state?.status === "active" && state.is_your_turn) {
@@ -358,7 +482,7 @@ export default function MultiGame() {
     try {
       applyState(await startMultiRoom(roomCode, token));
     } catch (cause) {
-      setFeedback(messageFrom(cause, "Could not start the game."));
+      setFeedback({ text: messageFrom(cause, "Could not start the game."), kind: "error" });
     } finally {
       setBusy(false);
     }
@@ -368,11 +492,11 @@ export default function MultiGame() {
     const socket = socketRef.current;
     if (!me?.is_host || busy) return;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      setFeedback("Reconnecting to the room…");
+      setFeedback({ text: "Reconnecting to the room…", kind: "error" });
       return;
     }
 
-    setFeedback("");
+    setFeedback(NO_FEEDBACK);
     setBusy(true);
     socket.send(JSON.stringify({ type: "restart" }));
   }
@@ -381,21 +505,37 @@ export default function MultiGame() {
     const word = input.trim();
     const socket = socketRef.current;
     if (!state?.is_your_turn) {
-      setFeedback(
-        state?.current_turn ? `Wait for ${state.current_turn}'s turn.` : "Wait for your turn.",
-      );
+      setFeedback({
+        text: state?.current_turn
+          ? `Wait for ${state.current_turn}'s turn.`
+          : "Wait for your turn.",
+        kind: "info",
+      });
       return;
     }
-    if (
-      !word ||
-      status !== "active" ||
-      !socket ||
-      socket.readyState !== WebSocket.OPEN
-    ) {
-      setFeedback("Reconnecting to the room…");
+    if (!word || status !== "active" || holdRef.current || !socket || socket.readyState !== WebSocket.OPEN) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        setFeedback({ text: "Reconnecting to the room…", kind: "error" });
+      }
       return;
     }
-    socket.send(JSON.stringify({ type: "submit", word, round: state.round }));
+    const remaining =
+      wordEndsAtRef.current == null
+        ? state.settings.word_seconds
+        : Math.max(0, (wordEndsAtRef.current - Date.now()) / 1000);
+    const nextHold: Hold = {
+      kind: "submit",
+      word,
+      remaining,
+      gameRemaining: gameRemainingRef.current,
+    };
+    holdRef.current = nextHold;
+    setHold(nextHold);
+    setWordEndsAt(null);
+    setFeedback({ text: word, kind: "success" });
+    socket.send(
+      JSON.stringify({ type: "submit", word, round: state.round, remaining_seconds: remaining }),
+    );
     setInput("");
   }
 
@@ -487,17 +627,33 @@ export default function MultiGame() {
     );
   }
 
-  const wordRemaining = secondsFromDeadline(state.word_ends_at, state.word_remaining_seconds, now);
+  const wordRemaining =
+    hold?.kind === "timeout"
+      ? 0
+      : hold?.kind === "submit"
+        ? hold.remaining
+        : state.is_your_turn && wordEndsAt != null
+          ? Math.max(0, (wordEndsAt - now) / 1000)
+          : state.word_ends_at
+            ? secondsFromDeadline(
+                state.word_ends_at,
+                state.word_remaining_seconds,
+                now - serverOffset,
+              )
+            : state.settings.word_seconds;
   const wordPercent = Math.min(
     100,
     Math.max(0, (wordRemaining / Math.max(1, state.settings.word_seconds)) * 100),
   );
-  const connectionLabel =
-    connection === "connected"
-      ? "Connected"
-      : connection === "reconnecting"
-        ? "Reconnecting…"
-        : "Connecting…";
+  // While a word loads, hold the co-op team clock where it stopped.
+  const teamRemaining = hold
+    ? hold.gameRemaining
+    : secondsFromDeadline(
+        state.ends_at,
+        state.remaining_seconds,
+        now - serverOffset,
+      );
+  const connectionLabel = CONNECTION_LABEL[connection];
   const roomHeader = (
     <header className={styles.multiHeader}>
       <h1 className={styles.roomTitle}>
@@ -515,11 +671,7 @@ export default function MultiGame() {
       </span>
     </header>
   );
-  const turnLabel = state.is_your_turn
-    ? "Your turn"
-    : state.current_turn
-      ? `${state.current_turn}'s turn`
-      : "Waiting for the next turn";
+  const turnLabel = turnLabelFor(state);
 
   return (
     <main className={`${styles.game} ${styles.multiGame}`}>
@@ -541,7 +693,7 @@ export default function MultiGame() {
             {mode === "coop" && (
               <div className={styles.multiTimerWrap}>
                 <p className={`${styles.gameTimer} ${styles.multiTimer}`}>
-                  {secondsFromDeadline(state.ends_at, state.remaining_seconds, now).toFixed(1)}
+                  {teamRemaining.toFixed(1)}
                 </p>
                 <span className={styles.timerLabel}>Team time</span>
               </div>
@@ -559,7 +711,7 @@ export default function MultiGame() {
               </p>
 
               <p className={styles.gameErrMsg} role="status" aria-live="polite">
-                {feedback}
+                {feedback.text}
               </p>
 
               <div className={styles.gameStats} aria-live="polite">
@@ -597,7 +749,26 @@ export default function MultiGame() {
                 )}
               </div>
 
-              <SharedWord state={state} />
+              <div className={styles.wordStage}>
+                {hold?.kind === "submit" && (
+                  <p className={styles.submittedChip} role="status" aria-live="polite">
+                    Verifying “{hold.word}”…
+                  </p>
+                )}
+
+                {hold?.kind === "timeout" ? (
+                  <div className={styles.wordPending} role="status" aria-live="polite">
+                    <span className={styles.loadingSpinner} aria-hidden="true" />
+                    <span>Next word…</span>
+                  </div>
+                ) : (
+                  <WordDisplay
+                    word={state.word}
+                    lastSyllable={state.last_syllable}
+                    highlight={state.settings.highlight_last}
+                  />
+                )}
+              </div>
 
               <div
                 className={styles.gameBarTrack}
@@ -626,7 +797,7 @@ export default function MultiGame() {
                       : `Waiting for ${state.current_turn ?? "the next player"}...`
                   }
                   value={input}
-                  disabled={!state.is_your_turn}
+                  disabled={!state.is_your_turn || hold !== null}
                   onChange={(event) => setInput(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key !== "Enter") return;
