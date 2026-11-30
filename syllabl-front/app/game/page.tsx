@@ -1,341 +1,320 @@
-/* eslint-disable react-hooks/set-state-in-effect, react-hooks/exhaustive-deps */
-"use client"
+"use client";
+
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
 import styles from "./game.module.css";
-import {useState, useEffect} from 'react';
+import { LoadingIndicator } from "../components/LoadingScreen";
+import {
+  ApiError,
+  createMultiRoom,
+  createSingleGame,
+  joinMultiRoom,
+  saveRoomCredentials,
+} from "../lib/api";
 
+type BusyAction = "solo" | "create" | "join" | null;
 
-const backEndUrl = 'https://syllabl.onrender.com/';
+const busyLabels: Record<Exclude<BusyAction, null>, string> = {
+  solo: "Creating your solo game…",
+  create: "Creating your room…",
+  join: "Joining room…",
+};
+
+function messageFrom(error: unknown, fallback: string): string {
+  if (error instanceof ApiError || error instanceof Error) return error.message;
+  return fallback;
+}
+
+function multiplier(value: number): string {
+  return `${Math.round(value * 100) / 100}×`;
+}
 
 export default function Game() {
+  const router = useRouter();
 
-    //default game setting vars
-    const gameTimeConst = 60;
-    const wordTimeConst = 5;
-    const countdownConst = 3;
-    const [showSettings, setSettings] = useState(true); //state to toggle settings
-    const [highlightLast, toggleHighlight] = useState(false);
-    const [showReset, toggleShowReset] = useState(true);
+  // Game settings. Multipliers stay visible for familiarity; scoring is points/min.
+  const [wordSeconds, setWordSeconds] = useState(5);
+  const [gameSeconds, setGameSeconds] = useState(60);
+  const [highlightLast, setHighlightLast] = useState(false);
+  const [showReset, setShowReset] = useState(true);
 
-    const [wordScoreMultiplier, setWordMultiplier] = useState(1);
-    const [gameScoreMultiplier, setGameMultiplier] = useState(1);
-    const [highlightMultiplier, setHighlightMultiplier] = useState(1);
-    const [resetMultiplier, setResetMultiplier] = useState(1);
+  // Multiplayer details, revealed inline when requested.
+  const [roomName, setRoomName] = useState("");
+  const [joinCode, setJoinCode] = useState("");
+  const [joinName, setJoinName] = useState("");
+  const [showCreateFields, setShowCreateFields] = useState(false);
+  const [showJoinFields, setShowJoinFields] = useState(false);
 
-    const [totalMultiplier, setTotalMultiplier] = useState(1);
+  const [busy, setBusy] = useState<BusyAction>(null);
+  const [error, setError] = useState("");
+  const navigatedAway = useRef(false);
 
-    const [countdown, setCountdown] = useState(countdownConst); //countdown before starting game
-    const [showCountdown, setShowCountdown] = useState(true); //toggle countdown popup
+  // Next.js preserves this page's state when it is hidden by navigation. Clear
+  // the transient button state so returning here never leaves everything disabled.
+  useLayoutEffect(() => {
+    return () => {
+      if (!navigatedAway.current) return;
+      navigatedAway.current = false;
+      setBusy(null);
+      setError("");
+      setShowCreateFields(false);
+      setShowJoinFields(false);
+    };
+  }, []);
 
-    const [lastSyllable, setLastSyllable] = useState('')
+  // Displayed as before; scoring itself is always points per minute.
+  // Game duration does not change the score rate, so it has no multiplier.
+  const wordModifier = 5 / wordSeconds;
+  const highlightModifier = highlightLast ? 0.7 : 1;
+  const resetModifier = showReset ? 1 : 1.1;
+  const totalModifier = wordModifier * highlightModifier * resetModifier;
 
-    //timer units are in seconds
-    const [time, setTime] = useState(wordTimeConst); //remaining time for curr word
-    const [wordEndTime, setWordEndTime] = useState<number | null>(null); //offset from when word is displayed
-    const [totalTime, setTotalTime] = useState(wordTimeConst); //total time given per word
-    const [totalGameTime, setTotalGameTime] = useState(gameTimeConst); //total game duration
-    const [gameEndTime, setGameEndTime] =  useState<number | null>(null); //live offset from game start
+  async function playSolo() {
+    setError("");
+    setBusy("solo");
+    try {
+      const { id } = await createSingleGame({
+        word_seconds: wordSeconds,
+        game_seconds: gameSeconds,
+        highlight_last: highlightLast,
+        show_reset: showReset,
+      });
+      navigatedAway.current = true;
+      router.push(`/game/single/${id}`);
+    } catch (cause) {
+      setError(messageFrom(cause, "Could not create a solo game."));
+      setBusy(null);
+    }
+  }
 
-    const [word, setWord] = useState(""); // starting/initial word
-    const [inputWord, setInputWord] = useState(""); //users input
-    const [score, setScore] = useState(0); //score per word will be based on length of final syllable, and if the final syllable is an entire word itself
-
-    const [errMsg, setErrMsg] = useState(""); 
-    const [errBool, setErrBool] = useState(false);
-
-    const [gameEndBool, setGameEndBool] = useState(false);
-
-    async function getWord() {
-        const response = await fetch(backEndUrl + "polls/get-word")
-
-        const data = await response.json();
-
-        setLastSyllable(data.syllables.at(-1));
-        setWord(data.word);
+  async function createRoom(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = roomName.trim();
+    if (!name) {
+      setError("Enter your name to create a room.");
+      return;
     }
 
-    async function checkWord() {
+    setError("");
+    setBusy("create");
+    try {
+      const result = await createMultiRoom({
+        name,
+        word_seconds: wordSeconds,
+        game_seconds: gameSeconds,
+        highlight_last: highlightLast,
+      });
+      saveRoomCredentials(result.code, { token: result.token, name });
+      navigatedAway.current = true;
+      router.push(`/game/multi/${result.code}`);
+    } catch (cause) {
+      setError(messageFrom(cause, "Could not create a multiplayer room."));
+      setBusy(null);
+    }
+  }
 
-        console.log("ran checkWord");
-
-        const response = await fetch(backEndUrl + "polls/check-word", {
-            method: 'POST',
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({initial_word: word, input_word: inputWord})
-        })
-
-        const data = await response.json();
-
-        setInputWord(""); //clear input box
-
-        if (data.message == "Valid") {
-            setInputWord(""); //clear input box
-            getWord(); //get new word
-
-            setTime(totalTime); //reset timer
-            setWordEndTime(Date.now() + totalTime * 1000)
-            console.log("valid word, reset time");
-
-            setErrBool(false); //remove err msg
-            setScore((prev) => prev + data.points);
-            console.log(data.points);
-        } else {
-            setErrMsg(data.message);
-            setErrBool(true);
-            console.log(errMsg)
-        }
-
+  async function joinRoom(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const code = joinCode.trim();
+    const name = joinName.trim();
+    if (!code || !name) {
+      setError("Enter a room code and your name to join.");
+      return;
     }
 
-    //On mount, get initial word, start countdown
-    useEffect(() => {
-        getWord();
-    }, []);
-
-    useEffect(() => {
-        setTotalMultiplier(Math.round(Math.max(wordScoreMultiplier * gameScoreMultiplier * highlightMultiplier * resetMultiplier) * 100) / 100)
-    }, [wordScoreMultiplier, gameScoreMultiplier, highlightMultiplier, resetMultiplier])
-
-    useEffect(() => {
-
-        const endTime = Date.now() + 3_000;
-
-        if (!showCountdown) {
-            return;
-        }
-
-        if (showSettings) {
-            return;
-        }
-
-        const timer = setInterval(() => {   
-
-            const remaining = Math.round(Math.max(0, Math.ceil(endTime - Date.now()) / 1000) * 10) / 10;
-
-            setCountdown(remaining);
-
-            if (remaining <= 0) {
-                setShowCountdown(false);
-                setGameEndTime(Date.now() + totalGameTime * 1000);
-                setWordEndTime(Date.now() + totalTime * 1000);
-            }
-
-        }, 10);
-
-        return () => clearInterval(timer);
-    }, [showCountdown, showSettings]);
-
-    //word timer
-    useEffect(() => {
-
-        if (gameEndBool || showCountdown || showSettings) {
-            return;
-        }
-
-        if (wordEndTime === null) { //set the end timestamp
-            setWordEndTime(Date.now() + totalTime * 1000)
-            console.log("set word end time")
-            return;
-        }
-
-        const timer = setInterval(() => {
-
-            // Calculate difference between curr time stamp and end timestamp from before, convert to seconds, 2 decimal place
-            const remaining = Math.round(Math.max(0, Math.ceil(wordEndTime - Date.now()) / 1000) * 100) / 100;
-
-            setTime(remaining);
-
-            //reset end timestamp when timestamp reached
-            if (remaining <= 0) {
-                getWord();
-                setErrBool(false); //clear err msg
-                setWordEndTime(Date.now() + totalTime * 1000);
-            }
-            
-        }, 10);
-
-        return () => clearInterval(timer);
-        
-        
-    }, [gameEndBool, showCountdown, wordEndTime, time]); //vars that trigger this useEffect
-
-    //game duration timer
-    useEffect(() => {
-
-        if (gameEndBool || showCountdown || showSettings) {
-            return;
-        }
-
-        if (gameEndTime === null) {
-            setGameEndTime(Date.now() + totalGameTime * 1000)
-            return;
-        }
-
-        const timer = setInterval(() => {
-
-            // Update remaining time to 1 decimal place
-            const remaining = Math.round(Math.max(0, Math.ceil(gameEndTime - Date.now()) / 1000) * 100) / 100;
-
-            setTotalGameTime(remaining);
-
-            if (remaining <= 0) {
-                setGameEndBool(true);
-                setTotalGameTime(gameTimeConst);
-                setGameEndTime(Date.now() + gameTimeConst * 1000);
-            }
-            
-        }, 10);
-
-        return () => clearInterval(timer);
-        
-    }, [gameEndBool, showCountdown, gameEndTime, showSettings]);
-
-    function startGame() {
-        setSettings(false);
-        setShowCountdown(true);
-        setTotalGameTime(totalGameTime);
+    setError("");
+    setBusy("join");
+    try {
+      const result = await joinMultiRoom(code, name);
+      saveRoomCredentials(result.code, { token: result.token, name });
+      navigatedAway.current = true;
+      router.push(`/game/multi/${result.code}`);
+    } catch (cause) {
+      setError(messageFrom(cause, "Could not join that room."));
+      setBusy(null);
     }
+  }
 
-    function resetGame() { //reset game timer, bool
-        setGameEndBool(false);
-        setTotalGameTime(totalGameTime);
-        setCountdown(3);
-        setShowCountdown(true);
-        setTime(totalTime);
-        setScore(0);
-        setInputWord("");
-        setErrMsg("");
-        setErrBool(false);
-        setGameEndTime(Date.now() + (totalGameTime + countdownConst) * 1000)
-        setSettings(true);
-    }
+  return (
+    <main className={styles.game}>
+      <div className={`${styles.gameSettings} ${styles.menuSettings}`}>
+        <h1 className={styles.menuTitle}>Game settings</h1>
 
-    return (
-        <main className={styles.game}> {/* could create a var for background-color, since this and gameErrMsg must share bg color */}
-            
-            <div className={styles.gameSettings} style={{zIndex: showSettings ? 11 : -1, visibility: showSettings ? "visible" : "hidden"}}>
-                <div className={styles.gameSettingChild}>
-                    Time per word: <span>{totalTime}</span>
-                    <input
-                        type="range"
-                        min={1}
-                        max={10}
-                        value={totalTime}
-                        onChange={(e) => {
-                            setTotalTime(Number(e.target.value));
-                            setTime(Number(e.target.value));
-                            setWordMultiplier(Math.round(Math.max(0, wordTimeConst/Number(e.target.value)) * 100) /100);
-                        }}
-                    />
-                    Score Multiplier: {wordScoreMultiplier}
-                </div>
-                <div className={styles.gameSettingChild}>
-                    Game Duration: <span>{totalGameTime}</span>
-                    <input
-                        type="range"
-                        min={1}
-                        max={180}
-                        value={totalGameTime}
-                        onChange={(e) => {
-                            setTotalGameTime(Number(e.target.value))
-                            setGameMultiplier(Math.round(Math.max(0, gameTimeConst/Number(e.target.value)) * 100) /100)
-                            }
-                        }
-                    />
-                    Score Multiplier: {gameScoreMultiplier}
-                </div>
-                <div className={styles.gameSettingChild}>
-                    Highlight Last Syllable
-                    <input 
-                    type="checkbox" 
-                    checked={highlightLast}
-                    onChange={(e) => {
-                        toggleHighlight(e.target.checked)
+        <div className={styles.gameSettingChild}>
+          <label htmlFor="word-seconds">
+            Time per word: <span>{wordSeconds}s</span>
+          </label>
+          <input
+            id="word-seconds"
+            type="range"
+            min={1}
+            max={10}
+            value={wordSeconds}
+            onChange={(event) => setWordSeconds(Number(event.target.value))}
+          />
+          <p className={styles.multiplierNote}>
+            Score multiplier: <strong>{multiplier(wordModifier)}</strong>
+          </p>
+        </div>
 
-                        if (e.target.checked) {
-                            setHighlightMultiplier(0.5);
-                        }
-                        else {
-                            setHighlightMultiplier(1);
-                        }
-                    }}
-                    />
-                    Score Multiplier: {highlightMultiplier}
-                </div>
-                <div className={styles.gameSettingChild}>
-                    Remove Reset Button
-                    <input 
-                        type="checkbox" 
-                        checked={!showReset}
-                        onChange={(e) => 
-                            {
-                                toggleShowReset(!e.target.checked)
-                            
-                                if (e.target.checked) {
-                                    setResetMultiplier(1.1);
-                                }
-                                else {
-                                    setResetMultiplier(1);
-                                }
-                            }
-                        }
-                    />
-                    Score Multiplier: {resetMultiplier}
-                </div>
+        <div className={styles.gameSettingChild}>
+          <label htmlFor="game-seconds">
+            Game duration: <span>{gameSeconds}s</span>
+          </label>
+          <input
+            id="game-seconds"
+            type="range"
+            min={1}
+            max={180}
+            value={gameSeconds}
+            onChange={(event) => setGameSeconds(Number(event.target.value))}
+          />
+          <p className={styles.multiplierNote}>
+            Game length only changes how long you play.
+          </p>
+        </div>
 
-                <div className={styles.gameCloseSettings}>
-                    Total Score Multiplier: {totalMultiplier}
-                    <button className={styles.gameResetButton} onClick={startGame}>Start</button>
-                </div>
-            </div>
+        <div className={styles.gameSettingChild}>
+          <label className={styles.checkLabel} htmlFor="highlight-last">
+            Highlight last syllable
+          </label>
+          <input
+            id="highlight-last"
+            type="checkbox"
+            checked={highlightLast}
+            onChange={(event) => setHighlightLast(event.target.checked)}
+          />
+          <p className={styles.multiplierNote}>
+            Score multiplier: <strong>{multiplier(highlightModifier)}</strong>
+          </p>
+        </div>
 
-            <div className={styles.gameCountdown} style={{zIndex: showCountdown ? 10: -1, visibility: showCountdown ? "visible" : "hidden"}}>{countdown}</div>
+        <div className={styles.gameSettingChild}>
+          <label className={styles.checkLabel} htmlFor="show-reset">
+            Remove Reset button <small>(single-player only)</small>
+          </label>
+          <input
+            id="show-reset"
+            type="checkbox"
+            checked={!showReset}
+            onChange={(event) => setShowReset(!event.target.checked)}
+          />
+          <p className={styles.multiplierNote}>
+            Score multiplier: <strong>{multiplier(resetModifier)}</strong>
+          </p>
+        </div>
 
-            <div className={styles.gameEndPopUp} style={{zIndex: gameEndBool ? 10 : -1, visibility: gameEndBool ? "visible" : "hidden"}}>
-                <p className={styles.gameScore}>Score: {score}</p>
-                <button className={styles.gameResetButton} onClick={resetGame}>Play Again</button>
-            </div>
+        {error && (
+          <p className={`${styles.gameErrMsg} ${styles.menuError}`} role="alert">
+            {error}
+          </p>
+        )}
 
-            <p className={styles.gameTimer}>{totalGameTime.toFixed(1)}</p>
+        <div className={styles.gameCloseSettings}>
+          <div className={styles.totalMultiplier} aria-live="polite">
+            <span>Total score multiplier</span>
+            <strong>{multiplier(totalModifier)}</strong>
+          </div>
+          <p className={styles.scoringNote}>
+            Multipliers are shown for reference. Scores are always points per minute.
+          </p>
 
-            <div className={styles.gameMidContainer}>
+          <div className={styles.menuActions}>
+            <button
+              className={styles.gameResetButton}
+              onClick={() => void playSolo()}
+              disabled={busy !== null}
+            >
+              {busy === "solo" ? "Starting…" : "Play solo"}
+            </button>
+            <button
+              className={styles.secondaryButton}
+              onClick={() => {
+                setError("");
+                setShowCreateFields((open) => !open);
+                setShowJoinFields(false);
+              }}
+              disabled={busy !== null}
+              aria-expanded={showCreateFields}
+            >
+              Create multiplayer room
+            </button>
+            <button
+              className={styles.secondaryButton}
+              onClick={() => {
+                setError("");
+                setShowJoinFields((open) => !open);
+                setShowCreateFields(false);
+              }}
+              disabled={busy !== null}
+              aria-expanded={showJoinFields}
+            >
+              Join multiplayer room
+            </button>
+          </div>
 
-                <p className={styles.gameErrMsg} style={{color: errBool ? "#FFFFFF" : "#242a4366"}}>{errMsg}</p>
+          {showCreateFields && (
+            <form className={styles.menuInlineFields} onSubmit={(event) => void createRoom(event)}>
+              <label className={styles.menuField} htmlFor="create-name">
+                Your name
+                <input
+                  id="create-name"
+                  type="text"
+                  maxLength={30}
+                  autoComplete="nickname"
+                  placeholder="Your name"
+                  value={roomName}
+                  onChange={(event) => setRoomName(event.target.value)}
+                />
+              </label>
+              <button className={styles.gameResetButton} type="submit" disabled={busy !== null}>
+                {busy === "create" ? "Creating…" : "Create room"}
+              </button>
+            </form>
+          )}
 
-                <div className={styles.gameOldWordContainer}>
-                    {highlightLast ? (
-                        <>
-                            {word.slice(0, word.length - lastSyllable.length)}
-                            <span className={styles.highlightedSyllable}>
-                                {lastSyllable}
-                            </span>
-                        </>
-                    ) : (
-                        word
-                    )}
-                </div>
+          {showJoinFields && (
+            <form className={styles.menuInlineFields} onSubmit={(event) => void joinRoom(event)}>
+              <label className={styles.menuField} htmlFor="join-code">
+                Room code
+                <input
+                  id="join-code"
+                  type="text"
+                  maxLength={12}
+                  placeholder="Room code"
+                  value={joinCode}
+                  onChange={(event) => setJoinCode(event.target.value)}
+                />
+              </label>
+              <label className={styles.menuField} htmlFor="join-name">
+                Your name
+                <input
+                  id="join-name"
+                  type="text"
+                  maxLength={30}
+                  autoComplete="nickname"
+                  placeholder="Your name"
+                  value={joinName}
+                  onChange={(event) => setJoinName(event.target.value)}
+                />
+              </label>
+              <button className={styles.gameResetButton} type="submit" disabled={busy !== null}>
+                {busy === "join" ? "Joining…" : "Join room"}
+              </button>
+            </form>
+          )}
 
-                <div className={styles.gameBarTrack}>
-                    <div className={styles.gameBar} style={{width: `${(time / totalTime) * 100}%`}}></div>
-                </div>
+          <button className={styles.menuBackButton} onClick={() => router.push("/")}>
+            Back to home
+          </button>
+        </div>
+      </div>
 
-                <input 
-                    autoFocus
-                    className={styles.gameNewWordContainer} 
-                    placeholder="Enter word here..." 
-                    value={inputWord} 
-                    onChange={(e) => setInputWord(e.target.value)}
-                    onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                            checkWord();
-                        } 
-                    }}
-                >
-                </input>
-                
-                <button className={styles.gameWordResetButton} style={{zIndex: showReset ? 10: -1, visibility: showReset ? "visible" : "hidden"}} onClick={() => {getWord()}}>Reset Word</button>
-            </div>
-        </main>
-    );
+      {busy && (
+        <div className={styles.loadingOverlay} aria-busy="true">
+          <LoadingIndicator label={busyLabels[busy]} detail="This usually takes a moment" />
+        </div>
+      )}
+    </main>
+  );
 }

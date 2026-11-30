@@ -1,0 +1,212 @@
+"""REST endpoints for concurrent single-player sessions and multiplayer rooms."""
+
+from __future__ import annotations
+
+import json
+
+from django.db import transaction
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
+
+from . import game_logic
+from .models import Room, RoomPlayer, SingleSession
+
+
+def _json_body(request) -> dict | None:
+    try:
+        data = json.loads(request.body or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _get_single(session_id):
+    try:
+        return SingleSession.objects.get(pk=session_id)
+    except (SingleSession.DoesNotExist, ValueError):
+        return None
+
+
+def _get_room(code: str):
+    return Room.objects.filter(code=code.upper()).first()
+
+
+# ---------------------------------------------------------------------------
+# Single player
+# ---------------------------------------------------------------------------
+
+
+@csrf_exempt
+@require_POST
+def create_single(request):
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid JSON body"}, status=400)
+
+    settings = game_logic.read_settings(data, include_reset=True)
+    word, syllables = game_logic.random_word()
+    session = SingleSession.objects.create(
+        settings=settings, word=word, syllables=syllables
+    )
+    return JsonResponse({"id": str(session.id)}, status=201)
+
+
+@require_GET
+def single_state(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    game_logic.refresh_single(session)
+    return JsonResponse(game_logic.serialize_single(session))
+
+
+@csrf_exempt
+@require_POST
+def start_single(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    game_logic.refresh_single(session)
+    if not game_logic.start_single(session):
+        return JsonResponse({"error": "Game already started"}, status=409)
+
+    return JsonResponse(game_logic.serialize_single(session))
+
+
+@csrf_exempt
+@require_POST
+def answer_single(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"message": "Invalid JSON body", "points": 0}, status=400)
+
+    game_logic.refresh_single(session)
+    message, points, _ = game_logic.answer_single(
+        session, data.get("word", data.get("input_word", ""))
+    )
+    status = 200 if points > 0 else 400
+    return JsonResponse(
+        {
+            "message": message,
+            "points": points,
+            "state": game_logic.serialize_single(session),
+        },
+        status=status,
+    )
+
+
+@csrf_exempt
+@require_POST
+def skip_single(request, session_id):
+    session = _get_single(session_id)
+    if session is None:
+        return JsonResponse({"error": "Session not found"}, status=404)
+
+    game_logic.refresh_single(session)
+    if session.status != "active":
+        return JsonResponse({"error": "Game is not active"}, status=409)
+
+    game_logic.skip_single_word(session)
+    return JsonResponse(game_logic.serialize_single(session))
+
+
+# ---------------------------------------------------------------------------
+# Multiplayer
+# ---------------------------------------------------------------------------
+
+
+@csrf_exempt
+@require_POST
+def create_multi(request):
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid JSON body"}, status=400)
+
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return JsonResponse({"error": "A player name is required"}, status=400)
+
+    settings = game_logic.read_settings(data, include_reset=False)
+    word, syllables = game_logic.random_word()
+
+    with transaction.atomic():
+        code = game_logic.generate_room_code()
+        room = Room.objects.create(
+            code=code, settings=settings, word=word, syllables=syllables
+        )
+        token = game_logic.generate_player_token()
+        RoomPlayer.objects.create(
+            room=room, token=token, name=name[:40], is_host=True
+        )
+
+    return JsonResponse(
+        {"code": code, "token": token, "state": game_logic.serialize_room(room, token)},
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_POST
+def join_multi(request):
+    data = _json_body(request)
+    if data is None:
+        return JsonResponse({"error": "Invalid JSON body"}, status=400)
+
+    code = str(data.get("code") or "").strip().upper()
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return JsonResponse({"error": "A player name is required"}, status=400)
+
+    room = _get_room(code)
+    if room is None:
+        return JsonResponse({"error": "Room not found"}, status=404)
+    if room.status != "waiting":
+        return JsonResponse({"error": "This game has already started"}, status=409)
+    if room.players.filter(name__iexact=name).exists():
+        return JsonResponse({"error": "That name is already taken"}, status=409)
+    if room.players.count() >= game_logic.MAX_PLAYERS_PER_ROOM:
+        return JsonResponse({"error": "This room is full"}, status=409)
+
+    token = game_logic.generate_player_token()
+    RoomPlayer.objects.create(room=room, token=token, name=name[:40])
+    return JsonResponse(
+        {"code": room.code, "token": token, "state": game_logic.serialize_room(room, token)}
+    )
+
+
+@require_GET
+def multi_state(request, code):
+    room = _get_room(code)
+    if room is None:
+        return JsonResponse({"error": "Room not found"}, status=404)
+
+    game_logic.refresh_room(room)
+    token = request.GET.get("token")
+    return JsonResponse(game_logic.serialize_room(room, token))
+
+
+@csrf_exempt
+@require_POST
+def start_multi(request, code):
+    room = _get_room(code)
+    if room is None:
+        return JsonResponse({"error": "Room not found"}, status=404)
+
+    data = _json_body(request)
+    token = str((data or {}).get("token") or "")
+    host = room.players.filter(token=token, is_host=True).first()
+    if host is None:
+        return JsonResponse({"error": "Only the host can start the game"}, status=403)
+
+    game_logic.refresh_room(room)
+    if not game_logic.start_room(room):
+        return JsonResponse({"error": "Game already started"}, status=409)
+
+    return JsonResponse(game_logic.serialize_room(room, token))
