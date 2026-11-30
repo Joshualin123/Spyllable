@@ -39,6 +39,7 @@ class SingleSessionTests(TestCase):
         state = self.client.get(f"/polls/single/{first_id}/").json()
         self.assertEqual(state["status"], "waiting")
         self.assertEqual(state["settings"]["game_seconds"], 60)
+        self.assertTrue(state["settings"]["highlight_last"])
         self.assertEqual(state["score_per_minute"], 0)
 
         self.assertEqual(self.client.post(f"/polls/single/{first_id}/start/").status_code, 200)
@@ -153,7 +154,7 @@ class MultiRoomTests(TestCase):
             self.assertEqual(player.last_answered_round, -1)
         self.assertFalse(game_logic.restart_room(room))
 
-    def test_wrong_word_does_not_cost_a_life_but_timeout_does(self):
+    def test_vs_turns_and_timeouts_follow_the_rules(self):
         post_json(self.client, f"/polls/multi/{self.code}/start/", {"token": self.host_token})
         room = Room.objects.get(code=self.code)
         room.word = "ingredient"
@@ -163,32 +164,111 @@ class MultiRoomTests(TestCase):
         host = RoomPlayer.objects.get(token=self.host_token)
         guest = RoomPlayer.objects.get(token=self.guest_token)
 
-        message, points, _ = game_logic.submit_room_answer(room, host, "banana", room.round)
-        self.assertEqual(points, 0)
+        # Only the current player may answer.
+        message, points, changed = game_logic.submit_room_answer(
+            room, guest, "enter", room.round
+        )
+        self.assertEqual((points, changed), (0, False))
+        self.assertIn("Host", message)
+
+        # A wrong word is just an error. It never costs a life or ends the turn.
+        message, points, changed = game_logic.submit_room_answer(
+            room, host, "banana", room.round
+        )
+        self.assertEqual((points, changed), (0, False))
         self.assertNotEqual(message, "Valid")
+        host.refresh_from_db()
+        self.assertEqual(host.lives, 3)
+
+        # A valid answer advances the word and passes the turn.
+        message, points, changed = game_logic.submit_room_answer(
+            room, host, "enter", room.round
+        )
+        self.assertEqual((message, points, changed), ("Valid", 5, True))
+        room.refresh_from_db()
+        self.assertEqual(room.turn_index, 1)
+
+        # A timeout removes one life and keeps the same word for the next player.
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.word_ends_at = timezone.now() - timedelta(seconds=1)
+        room.save(update_fields=["word", "syllables", "word_ends_at"])
+        self.assertTrue(game_logic.refresh_room(room))
+        room.refresh_from_db()
         guest.refresh_from_db()
-        self.assertEqual(guest.lives, 3)
+        host.refresh_from_db()
+        self.assertEqual(guest.lives, 2)
+        self.assertEqual(host.lives, 3)
+        self.assertEqual(room.word, "ingredient")
+        self.assertEqual(room.turn_index, 0)
+        self.assertEqual(room.status, "active")
 
-        message, points, _ = game_logic.submit_room_answer(room, host, "enter", room.round)
-        self.assertEqual((message, points), ("Valid", 5))
+    def test_coop_uses_a_shared_timer_and_never_costs_lives(self):
+        created = post_json(
+            self.client,
+            "/polls/multi/",
+            {
+                "name": "Host",
+                "word_seconds": 5,
+                "game_seconds": 30,
+                "mode": "coop",
+            },
+        )
+        code = created.json()["code"]
+        host_token = created.json()["token"]
+        joined = post_json(self.client, "/polls/multi/join/", {"code": code, "name": "Guest"})
+        guest_token = joined.json()["token"]
+        post_json(self.client, f"/polls/multi/{code}/start/", {"token": host_token})
 
-        for expected_round in range(3):
-            room.refresh_from_db()
-            room.word_ends_at = timezone.now() - timedelta(seconds=1)
-            room.save(update_fields=["word_ends_at"])
-            game_logic.refresh_room(room)
+        room = Room.objects.get(code=code)
+        self.assertEqual(room.settings["mode"], "coop")
+        self.assertIsNotNone(room.ends_at)
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.word_ends_at = timezone.now() - timedelta(seconds=1)
+        room.save(update_fields=["word", "syllables", "word_ends_at"])
 
-            host.refresh_from_db()
-            guest.refresh_from_db()
-            host.last_answered_round = room.round
-            host.save(update_fields=["last_answered_round"])
+        self.assertTrue(game_logic.refresh_room(room))
+        room.refresh_from_db()
+        self.assertEqual(room.status, "active")
+        self.assertEqual(room.word, "ingredient")
+        self.assertEqual(room.turn_index, 1)
+        for player in room.players.all():
+            self.assertEqual(player.lives, 3)
 
-            if expected_round < 2:
-                self.assertEqual(guest.lives, 2 - expected_round)
-            else:
-                self.assertEqual(guest.lives, 0)
-                self.assertEqual(room.status, "finished")
-                self.assertEqual(room.winner, "Host")
+        room.ends_at = timezone.now() - timedelta(seconds=1)
+        room.save(update_fields=["ends_at"])
+        self.assertTrue(game_logic.refresh_room(room))
+        room.refresh_from_db()
+        self.assertEqual(room.status, "finished")
+        self.assertEqual(room.winner, "Team")
+
+    def test_custom_lives_are_applied_and_restored_on_restart(self):
+        created = post_json(
+            self.client,
+            "/polls/multi/",
+            {"name": "Host", "mode": "vs", "lives": 5},
+        )
+        code = created.json()["code"]
+        token = created.json()["token"]
+        post_json(self.client, "/polls/multi/join/", {"code": code, "name": "Guest"})
+        self.assertEqual(
+            list(RoomPlayer.objects.filter(room__code=code).values_list("lives", flat=True)),
+            [5, 5],
+        )
+
+        post_json(self.client, f"/polls/multi/{code}/start/", {"token": token})
+        room = Room.objects.get(code=code)
+        room.status = "finished"
+        room.finished_at = timezone.now()
+        room.save(update_fields=["status", "finished_at"])
+        RoomPlayer.objects.filter(room=room).update(lives=1, points=8)
+
+        self.assertTrue(game_logic.restart_room(room))
+        self.assertEqual(
+            list(RoomPlayer.objects.filter(room=room).values_list("lives", flat=True)),
+            [5, 5],
+        )
 
 
 class MultiWebSocketTests(TransactionTestCase):

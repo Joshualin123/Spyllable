@@ -2,6 +2,7 @@
 import {useState} from 'react';
 import { Rubik_Spray_Paint } from "next/font/google";
 import { useRouter } from "next/navigation";
+import { GameRules } from "./components/GameRules";
 
 const rubikSprayPaint = Rubik_Spray_Paint({
   subsets: ["latin"],
@@ -10,7 +11,7 @@ const rubikSprayPaint = Rubik_Spray_Paint({
 
 export default function Home() {
 
-  const [showRules, setShowRules] = useState(false);
+  const [showRules, setShowRules] = useState(true);
   const router = useRouter();
 
   return (
@@ -25,19 +26,18 @@ export default function Home() {
             <span className="logo-dot">.</span>
             io
           </h1>
+          {showRules && <GameRules />}
           <div className='home-mid-bottom-container'>
             <button className='home-start-button' onClick={() => router.push("/game")}>Play</button>
-            <button className='home-rules-button' 
-            onClick={() => setShowRules(true)}>How To Play</button>
+            <button
+              className='home-rules-button'
+              onClick={() => setShowRules((open) => !open)}
+              aria-expanded={showRules}
+            >
+              {showRules ? "Hide rules" : "Show rules"}
+            </button>
           </div>
-          
-        </div>
-        <div className={`home-info-pop-up ${showRules ? "front" : "behind"}`}>
-          A random word will be generated. You have a limited amount of time to type a word 
-          which begins with the final syllable of the previous word (Ex. Sur-pass &rarr; pass-ing). No names of any sort are valid, 
-          this includes things like countries, peoples names, or brands.
 
-          <button className='home-info-pop-up-close' onClick={() => setShowRules(false)}>Close</button>
         </div>
 
       </main>

@@ -10,6 +10,7 @@ import {
   createSingleGame,
   joinMultiRoom,
   saveRoomCredentials,
+  type MultiMode,
 } from "../lib/api";
 
 type BusyAction = "solo" | "create" | "join" | null;
@@ -35,8 +36,10 @@ export default function Game() {
   // Game settings. Multipliers stay visible for familiarity; scoring is points/min.
   const [wordSeconds, setWordSeconds] = useState(5);
   const [gameSeconds, setGameSeconds] = useState(60);
-  const [highlightLast, setHighlightLast] = useState(false);
+  const [highlightLast, setHighlightLast] = useState(true);
   const [showReset, setShowReset] = useState(true);
+  const [multiMode, setMultiMode] = useState<MultiMode>("vs");
+  const [lives, setLives] = useState(3);
 
   // Multiplayer details, revealed inline when requested.
   const [roomName, setRoomName] = useState("");
@@ -65,7 +68,7 @@ export default function Game() {
   // Displayed as before; scoring itself is always points per minute.
   // Game duration does not change the score rate, so it has no multiplier.
   const wordModifier = 5 / wordSeconds;
-  const highlightModifier = highlightLast ? 0.7 : 1;
+  const highlightModifier = highlightLast ? 1 : 1.5;
   const resetModifier = showReset ? 1 : 1.1;
   const totalModifier = wordModifier * highlightModifier * resetModifier;
 
@@ -103,6 +106,8 @@ export default function Game() {
         word_seconds: wordSeconds,
         game_seconds: gameSeconds,
         highlight_last: highlightLast,
+        mode: multiMode,
+        lives,
       });
       saveRoomCredentials(result.code, { token: result.token, name });
       navigatedAway.current = true;
@@ -170,13 +175,61 @@ export default function Game() {
             onChange={(event) => setGameSeconds(Number(event.target.value))}
           />
           <p className={styles.multiplierNote}>
-            Game length only changes how long you play.
+            {multiMode === "vs"
+              ? "VS has no overall game timer."
+              : "Game length only changes how long you play."}
           </p>
         </div>
 
         <div className={styles.gameSettingChild}>
+          <p className={styles.settingHeading}>Multiplayer mode</p>
+          <div className={styles.modeToggle} role="group" aria-label="Multiplayer mode">
+            <button
+              type="button"
+              className={`${styles.modeButton} ${multiMode === "coop" ? styles.modeActive : ""}`}
+              aria-pressed={multiMode === "coop"}
+              onClick={() => setMultiMode("coop")}
+            >
+              Co-op
+            </button>
+            <button
+              type="button"
+              className={`${styles.modeButton} ${multiMode === "vs" ? styles.modeActive : ""}`}
+              aria-pressed={multiMode === "vs"}
+              onClick={() => setMultiMode("vs")}
+            >
+              VS
+            </button>
+          </div>
+          <p className={styles.multiplierNote}>
+            {multiMode === "coop"
+              ? "Shared timer and team score. No lives."
+              : "Turn-based. No overall timer. Lives are on."}
+          </p>
+        </div>
+
+        {multiMode === "vs" && (
+          <div className={styles.gameSettingChild}>
+            <label htmlFor="multi-lives">
+              Lives each: <span>{lives}</span>
+            </label>
+            <input
+              id="multi-lives"
+              type="range"
+              min={1}
+              max={10}
+              value={lives}
+              onChange={(event) => setLives(Number(event.target.value))}
+            />
+            <p className={styles.multiplierNote}>
+              Only a word-timer timeout removes a life.
+            </p>
+          </div>
+        )}
+
+        <div className={styles.gameSettingChild}>
           <label className={styles.checkLabel} htmlFor="highlight-last">
-            Highlight last syllable
+            Highlight last syllable <small>(default on)</small>
           </label>
           <input
             id="highlight-last"

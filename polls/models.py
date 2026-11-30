@@ -39,6 +39,7 @@ class Room(models.Model):
     word = models.CharField(max_length=100)
     syllables = models.JSONField(default=list)
     round = models.PositiveIntegerField(default=0)
+    turn_index = models.PositiveSmallIntegerField(default=0)
     status = models.CharField(
         max_length=10, choices=SessionStatus.choices, default=SessionStatus.WAITING
     )

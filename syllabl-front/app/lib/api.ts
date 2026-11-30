@@ -28,10 +28,14 @@ export interface SingleSettings {
   show_reset: boolean;
 }
 
+export type MultiMode = "coop" | "vs";
+
 export interface MultiSettings {
   word_seconds: number;
   game_seconds: number;
   highlight_last: boolean;
+  mode: MultiMode;
+  lives: number;
 }
 
 export interface SingleState {
@@ -60,17 +64,23 @@ export interface MultiPlayer {
   final_score_per_minute: number | null;
   is_host: boolean;
   is_you: boolean;
+  is_your_turn: boolean;
   connected: boolean;
 }
 
 export interface MultiState {
   code: string;
   status: GameStatus;
+  mode: MultiMode;
   settings: MultiSettings;
   word: string;
   syllables: string[];
   last_syllable: string;
   round: number;
+  turn_index: number;
+  current_turn: string | null;
+  is_your_turn: boolean;
+  team_points: number;
   remaining_seconds: number;
   word_remaining_seconds: number;
   ends_at: string | null;

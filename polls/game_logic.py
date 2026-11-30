@@ -73,11 +73,41 @@ def read_settings(data: dict, *, include_reset: bool) -> dict:
     settings = {
         "word_seconds": _clamped_int(data.get("word_seconds"), 5, 1, 10),
         "game_seconds": _clamped_int(data.get("game_seconds"), 60, 1, 180),
-        "highlight_last": _as_bool(data.get("highlight_last"), False),
+        "highlight_last": _as_bool(data.get("highlight_last"), True),
     }
     if include_reset:
         settings["show_reset"] = _as_bool(data.get("show_reset"), True)
     return settings
+
+
+def read_multi_settings(data: dict) -> dict:
+    """Settings for a multiplayer room, including mode and VS lives."""
+    settings = read_settings(data, include_reset=False)
+    mode = str(data.get("mode") or "vs").strip().lower()
+    settings["mode"] = "coop" if mode in {"coop", "cooperative", "co-operative"} else "vs"
+    settings["lives"] = _clamped_int(data.get("lives"), 3, 1, 10)
+    return settings
+
+
+def _room_settings(room) -> dict:
+    """Room settings with defaults for rooms created before modes existed."""
+    settings = dict(room.settings or {})
+    settings.setdefault("word_seconds", 5)
+    settings.setdefault("game_seconds", 60)
+    settings.setdefault("highlight_last", True)
+    settings.setdefault("mode", "vs")
+    settings.setdefault("lives", 3)
+    settings["mode"] = "coop" if settings["mode"] == "coop" else "vs"
+    settings["lives"] = _clamped_int(settings["lives"], 3, 1, 10)
+    return settings
+
+
+def _room_mode(room) -> str:
+    return "coop" if _room_settings(room)["mode"] == "coop" else "vs"
+
+
+def room_lives(room) -> int:
+    return _clamped_int(_room_settings(room)["lives"], 3, 1, 10)
 
 
 def _iso(value) -> str | None:
@@ -219,57 +249,115 @@ def generate_player_token() -> str:
     return secrets.token_urlsafe(24)
 
 
+def _ordered_room_players(room):
+    return list(room.players.all())
+
+
+def _eligible_turn_indices(room, players) -> list[int]:
+    """Indices of players allowed to take the next turn."""
+    if _room_mode(room) == "coop":
+        return list(range(len(players)))
+    alive = [index for index, player in enumerate(players) if player.lives > 0]
+    return alive or list(range(len(players)))
+
+
+def _current_turn(room, players=None):
+    """Return the player whose turn it is and that player's index."""
+    if players is None:
+        players = _ordered_room_players(room)
+    if not players:
+        return None, 0
+
+    eligible = _eligible_turn_indices(room, players)
+    eligible_set = set(eligible)
+    start = room.turn_index % len(players)
+    for offset in range(len(players)):
+        index = (start + offset) % len(players)
+        if index in eligible_set:
+            return players[index], index
+    return players[start], start
+
+
+def _advance_turn_index(room, players, current_index: int) -> int:
+    """Move the turn to the next player who is still allowed to play."""
+    if not players:
+        return 0
+    eligible = _eligible_turn_indices(room, players)
+    eligible_set = set(eligible)
+    for offset in range(1, len(players) + 1):
+        index = (current_index + offset) % len(players)
+        if index in eligible_set:
+            return index
+    return current_index % len(players)
+
+
 def _advance_room_word(room, now) -> None:
     room.word, room.syllables = random_word()
     room.round += 1
-    room.word_ends_at = now + timedelta(seconds=room.settings["word_seconds"])
+    room.word_ends_at = now + timedelta(seconds=_room_settings(room)["word_seconds"])
 
 
 def serialize_room(room, token: str | None = None, now=None) -> dict:
     now = now or timezone.now()
+    settings = _room_settings(room)
+    mode = settings["mode"]
 
     if room.status == "waiting" or room.started_at is None:
         elapsed = 0.0
-        remaining = room.settings["game_seconds"]
-        word_remaining = room.settings["word_seconds"]
+        remaining = float(settings["game_seconds"]) if mode == "coop" else 0.0
+        word_remaining = float(settings["word_seconds"])
     else:
         end = room.finished_at or now
         elapsed = max(0.0, (end - room.started_at).total_seconds())
-        remaining = _remaining(room.ends_at, now)
+        remaining = _remaining(room.ends_at, now) if room.ends_at is not None else 0.0
         word_remaining = (
             _remaining(room.word_ends_at, now) if room.status == "active" else 0.0
         )
 
-    players = []
-    for player in room.players.all():
-        final_rate = None
-        if room.status == "finished":
-            duration = (
-                (room.finished_at or room.ends_at) - room.started_at
-            ).total_seconds()
-            final_rate = _rate(player.points, duration)
+    all_players = _ordered_room_players(room)
+    current_player, current_index = _current_turn(room, all_players)
+    final_duration = None
+    if room.status == "finished" and room.started_at is not None:
+        final_duration = (
+            (room.finished_at or room.ends_at or now) - room.started_at
+        ).total_seconds()
 
+    players = []
+    for player in all_players:
         players.append(
             {
                 "name": player.name,
                 "lives": player.lives,
                 "points": player.points,
                 "score_per_minute": _rate(player.points, elapsed),
-                "final_score_per_minute": final_rate,
+                "final_score_per_minute": (
+                    _rate(player.points, final_duration)
+                    if final_duration is not None
+                    else None
+                ),
                 "is_host": player.is_host,
                 "is_you": token is not None and player.token == token,
+                "is_your_turn": current_player is not None and player.pk == current_player.pk,
                 "connected": player.is_connected,
             }
         )
 
+    team_points = sum(player.points for player in all_players)
     return {
         "code": room.code,
         "status": room.status,
-        "settings": room.settings,
+        "mode": mode,
+        "settings": settings,
         "word": room.word,
         "syllables": room.syllables,
         "last_syllable": room.syllables[-1],
         "round": room.round,
+        "turn_index": current_index,
+        "current_turn": current_player.name if current_player else None,
+        "is_your_turn": (
+            token is not None and current_player is not None and current_player.token == token
+        ),
+        "team_points": sum(player.points for player in all_players),
         "remaining_seconds": remaining,
         "word_remaining_seconds": word_remaining,
         "ends_at": _iso(room.ends_at),
@@ -284,11 +372,25 @@ def start_room(room) -> bool:
         return False
 
     now = timezone.now()
+    settings = _room_settings(room)
     room.status = "active"
     room.started_at = now
-    room.ends_at = now + timedelta(seconds=room.settings["game_seconds"])
-    room.word_ends_at = now + timedelta(seconds=room.settings["word_seconds"])
-    room.save(update_fields=["status", "started_at", "ends_at", "word_ends_at"])
+    room.turn_index = 0
+    room.ends_at = (
+        now + timedelta(seconds=settings["game_seconds"])
+        if settings["mode"] == "coop"
+        else None
+    )
+    room.word_ends_at = now + timedelta(seconds=settings["word_seconds"])
+    room.save(
+        update_fields=[
+            "status",
+            "started_at",
+            "turn_index",
+            "ends_at",
+            "word_ends_at",
+        ]
+    )
     return True
 
 
@@ -311,6 +413,7 @@ def restart_room(room) -> bool:
         locked.word = word
         locked.syllables = syllables
         locked.round = 0
+        locked.turn_index = 0
         locked.winner = ""
         locked.started_at = None
         locked.ends_at = None
@@ -322,6 +425,7 @@ def restart_room(room) -> bool:
                 "word",
                 "syllables",
                 "round",
+                "turn_index",
                 "winner",
                 "started_at",
                 "ends_at",
@@ -329,22 +433,24 @@ def restart_room(room) -> bool:
                 "finished_at",
             ]
         )
-        locked.players.update(lives=3, points=0, last_answered_round=-1)
+        locked.players.update(
+            lives=room_lives(locked), points=0, last_answered_round=-1
+        )
 
     room.refresh_from_db()
     return True
 
 
 def refresh_room(room, now=None) -> bool:
-    """Apply shared timers and lives; returns True when the room changed."""
+    """Apply turn timers, lives and co-op game time; True when state changed."""
     if room.status != "active":
         return False
 
     now = now or timezone.now()
+    mode = _room_mode(room)
 
-    if room.ends_at is not None and now >= room.ends_at:
-        leader = room.players.order_by("-points", "joined_at", "id").first()
-        _finish_room(room, room.ends_at, leader.name if leader else "")
+    if mode == "coop" and room.ends_at is not None and now >= room.ends_at:
+        _finish_room(room, room.ends_at, "Team")
         return True
 
     if room.word_ends_at is None or now < room.word_ends_at:
@@ -355,23 +461,36 @@ def refresh_room(room, now=None) -> bool:
         if locked.status != "active" or now < locked.word_ends_at:
             return False
 
-        players = list(locked.players.select_for_update())
-        for player in players:
-            if player.lives > 0 and player.last_answered_round != locked.round:
-                player.lives -= 1
-                player.save(update_fields=["lives"])
+        players = list(locked.players.select_for_update().order_by("joined_at", "id"))
+        current_player, current_index = _current_turn(locked, players)
 
-        alive = [player for player in players if player.lives > 0]
-
-        # A solo room should keep going until its timer expires or the player
-        # runs out of lives. With two or more players, one survivor wins.
-        should_finish = not alive or (len(players) > 1 and len(alive) == 1)
-        if should_finish:
-            winner = alive[0].name if len(alive) == 1 else ""
-            _finish_room(locked, now, winner)
+        if current_player is None:
+            _finish_room(locked, now)
+        elif mode == "coop":
+            # Co-op has no lives. A missed word simply passes the same word on.
+            locked.round += 1
+            locked.turn_index = _advance_turn_index(locked, players, current_index)
+            locked.word_ends_at = now + timedelta(
+                seconds=_room_settings(locked)["word_seconds"]
+            )
+            locked.save(update_fields=["round", "turn_index", "word_ends_at"])
         else:
-            _advance_room_word(locked, now)
-            locked.save(update_fields=["word", "syllables", "round", "word_ends_at"])
+            # VS: only the player whose turn timed out loses a life. The same
+            # word is passed to the next living player.
+            current_player.lives = max(0, current_player.lives - 1)
+            current_player.save(update_fields=["lives"])
+            alive = [player for player in players if player.lives > 0]
+
+            if not alive or (len(players) > 1 and len(alive) == 1):
+                winner = alive[0].name if len(alive) == 1 else ""
+                _finish_room(locked, now, winner)
+            else:
+                locked.round += 1
+                locked.turn_index = _advance_turn_index(locked, players, current_index)
+                locked.word_ends_at = now + timedelta(
+                    seconds=_room_settings(locked)["word_seconds"]
+                )
+                locked.save(update_fields=["round", "turn_index", "word_ends_at"])
 
         # Keep the caller's instance in sync with the locked database values.
         room.status = locked.status
@@ -380,6 +499,7 @@ def refresh_room(room, now=None) -> bool:
         room.word = locked.word
         room.syllables = locked.syllables
         room.round = locked.round
+        room.turn_index = locked.turn_index
         room.word_ends_at = locked.word_ends_at
 
     return True
@@ -388,7 +508,7 @@ def refresh_room(room, now=None) -> bool:
 def submit_room_answer(
     room, player, submitted_word: str, expected_round: object = None
 ) -> tuple[str, int, bool]:
-    """Score an answer and advance the shared word if everyone has answered."""
+    """Score the current player's answer and pass the turn on."""
     with transaction.atomic():
         locked_room = type(room).objects.select_for_update().get(pk=room.pk)
         locked_player = type(player).objects.select_for_update().get(pk=player.pk)
@@ -396,7 +516,7 @@ def submit_room_answer(
         if locked_room.status != "active":
             return "Game is not active", 0, False
 
-        if locked_player.lives <= 0:
+        if _room_mode(locked_room) == "vs" and locked_player.lives <= 0:
             return "You are out of lives", 0, False
 
         if expected_round is not None:
@@ -406,6 +526,17 @@ def submit_room_answer(
             except (TypeError, ValueError):
                 return "Invalid word round", 0, False
 
+        players = list(
+            locked_room.players.select_for_update().order_by("joined_at", "id")
+        )
+        current_player, current_index = _current_turn(locked_room, players)
+        if current_player is None or current_player.pk != locked_player.pk:
+            return (
+                f"Wait for {current_player.name}'s turn" if current_player else "No turn available",
+                0,
+                False,
+            )
+
         message, points = score_answer(locked_room.syllables, submitted_word)
         if points == 0:
             return message, 0, False
@@ -414,21 +545,27 @@ def submit_room_answer(
         locked_player.last_answered_round = locked_room.round
         locked_player.save(update_fields=["points", "last_answered_round"])
 
-        changed = False
-        alive = locked_room.players.filter(lives__gt=0)
-        if all(other.last_answered_round == locked_room.round for other in alive):
-            _advance_room_word(locked_room, timezone.now())
-            locked_room.save(
-                update_fields=["word", "syllables", "round", "word_ends_at"]
-            )
-            changed = True
+        _advance_room_word(locked_room, timezone.now())
+        locked_room.turn_index = _advance_turn_index(
+            locked_room, players, current_index
+        )
+        locked_room.save(
+            update_fields=[
+                "word",
+                "syllables",
+                "round",
+                "turn_index",
+                "word_ends_at",
+            ]
+        )
 
         # Keep the caller's instances in sync with the locked database values.
         room.word = locked_room.word
         room.syllables = locked_room.syllables
         room.round = locked_room.round
+        room.turn_index = locked_room.turn_index
         room.word_ends_at = locked_room.word_ends_at
         player.points = locked_player.points
         player.last_answered_round = locked_player.last_answered_round
 
-        return message, points, changed
+        return message, points, True

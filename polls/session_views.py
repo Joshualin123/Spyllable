@@ -10,6 +10,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from . import game_logic
+from .broadcast import broadcast_room_state
 from .models import Room, RoomPlayer, SingleSession
 
 
@@ -133,7 +134,7 @@ def create_multi(request):
     if not name:
         return JsonResponse({"error": "A player name is required"}, status=400)
 
-    settings = game_logic.read_settings(data, include_reset=False)
+    settings = game_logic.read_multi_settings(data)
     word, syllables = game_logic.random_word()
 
     with transaction.atomic():
@@ -143,7 +144,11 @@ def create_multi(request):
         )
         token = game_logic.generate_player_token()
         RoomPlayer.objects.create(
-            room=room, token=token, name=name[:40], is_host=True
+            room=room,
+            token=token,
+            name=name[:40],
+            is_host=True,
+            lives=settings["lives"],
         )
 
     return JsonResponse(
@@ -175,7 +180,13 @@ def join_multi(request):
         return JsonResponse({"error": "This room is full"}, status=409)
 
     token = game_logic.generate_player_token()
-    RoomPlayer.objects.create(room=room, token=token, name=name[:40])
+    RoomPlayer.objects.create(
+        room=room,
+        token=token,
+        name=name[:40],
+        lives=game_logic.room_lives(room),
+    )
+    broadcast_room_state(room.code, token)
     return JsonResponse(
         {"code": room.code, "token": token, "state": game_logic.serialize_room(room, token)}
     )
@@ -209,4 +220,5 @@ def start_multi(request, code):
     if not game_logic.start_room(room):
         return JsonResponse({"error": "Game already started"}, status=409)
 
+    broadcast_room_state(room.code, token)
     return JsonResponse(game_logic.serialize_room(room, token))

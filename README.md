@@ -4,9 +4,11 @@ A game where you chain words together by their last syllables. A random word is 
 ## Game modes
 
 - **Single player:** every game is a server-backed session with its own ID, word, timers and score, so any number of games can run concurrently in separate tabs or on different devices.
-- **Multiplayer:** players join a room by code over WebSockets. Everyone sees the same word; a correct answer scores points for the player who submitted it. If a player lets the word timer expire, they lose one of their three lives. With two or more players, the last player with lives wins; a solo room keeps playing until its timer expires or its player runs out of lives. The host can restart a finished room from the results screen. Invalid or wrongly-started words only show an error — they never cost a life.
+- **Multiplayer co-op:** players join a room by code over WebSockets and take turns. Everyone shares one game timer and one team score. A missed word passes the same word to the next player; there are no lives.
+- **Multiplayer VS:** turns rotate with no overall game timer. Each player starts with the room's configured number of lives (default 3). Only a word-timer timeout costs the current player a life, and the next living player must answer the same word. The last player with lives wins. Invalid or wrongly-started words only show an error — they never cost a life.
+- The host can restart a finished room from the results screen. State changes are broadcast to every connected player immediately, with a slow HTTP sync as a fallback.
 
-Score is shown live as **points per minute** (points divided by elapsed playing time) and again as a final score/min when the game ends. The game-duration slider only sets how long the game lasts; it no longer changes the score.
+Score is shown live as **points per minute** (points divided by elapsed playing time) and again as a final score/min when the game ends. The game-duration slider only sets how long solo and co-op games last; it does not change the score. Highlighting the final syllable is on by default; turning it off shows a 1.5× reference multiplier.
 
 ## Backend endpoints
 
@@ -19,7 +21,7 @@ All endpoints are under `/polls/`:
 | POST | `single/<id>/start/` | Start the countdown/game |
 | POST | `single/<id>/answer/` | Submit `{word}` |
 | POST | `single/<id>/skip/` | Draw a new word |
-| POST | `multi/` | Create a room with `{name, word_seconds, game_seconds, highlight_last}` |
+| POST | `multi/` | Create a room with `{name, word_seconds, game_seconds, highlight_last, mode, lives}` (`mode` is `coop` or `vs`) |
 | POST | `multi/join/` | Join with `{code, name}` |
 | GET | `multi/<code>/` | Read room state |
 | POST | `multi/<code>/start/` | Host starts the game with `{token}` |

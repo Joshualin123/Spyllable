@@ -11,6 +11,7 @@ import {
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
+import { GameRules } from "../../../components/GameRules";
 import {
   ApiError,
   clearRoomCredentials,
@@ -35,12 +36,21 @@ function messageFrom(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function hearts(lives: number): string {
-  const count = Math.max(0, Math.min(3, lives));
-  return "♥".repeat(count) + "♡".repeat(3 - count);
+function hearts(lives: number, maxLives = 3): string {
+  const total = Math.max(1, Math.min(10, maxLives));
+  const count = Math.max(0, Math.min(total, lives));
+  return "♥".repeat(count) + "♡".repeat(total - count);
 }
 
-function PlayerRow({ player }: { player: MultiPlayer }) {
+function PlayerRow({
+  player,
+  maxLives,
+  showLives,
+}: {
+  player: MultiPlayer;
+  maxLives: number;
+  showLives: boolean;
+}) {
   return (
     <li className={styles.playerRow}>
       <span className={styles.playerName}>
@@ -48,9 +58,11 @@ function PlayerRow({ player }: { player: MultiPlayer }) {
         {player.is_host && <span className={styles.hostBadge}>Host</span>}
         {player.is_you && <span className={styles.youBadge}>You</span>}
       </span>
-      <span className={styles.lives} aria-label={`${player.lives} lives remaining`}>
-        {hearts(player.lives)}
-      </span>
+      {showLives && (
+        <span className={styles.lives} aria-label={`${player.lives} lives remaining`}>
+          {hearts(player.lives, maxLives)}
+        </span>
+      )}
       <span className={styles.pointsLabel}>
         {player.points} pts · {formatScore(player.score_per_minute)}/min
       </span>
@@ -110,6 +122,8 @@ export default function MultiGame() {
   const [now, setNow] = useState(() => Date.now());
 
   const socketRef = useRef<WebSocket | null>(null);
+  const stateRef = useRef<MultiState | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
 
   const token = credentials?.token ?? null;
@@ -123,6 +137,32 @@ export default function MultiGame() {
     [state],
   );
   const status = state?.status;
+  const mode = state?.mode ?? "vs";
+  const maxLives = state?.settings.lives ?? 3;
+
+  // Central state application keeps every transport (WS, REST, reconnect) in sync
+  // and clears stale input as soon as the turn or word changes.
+  const applyState = useCallback((next: MultiState) => {
+    const previous = stateRef.current;
+    const changedTurn =
+      !previous ||
+      previous.status !== next.status ||
+      previous.round !== next.round ||
+      previous.current_turn !== next.current_turn;
+    if (changedTurn) {
+      setInput("");
+    }
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  const clearRoom = useCallback((code: string, message: string) => {
+    clearRoomCredentials(code);
+    stateRef.current = null;
+    setCredentials(null);
+    setState(null);
+    setLoadError(message);
+  }, []);
 
   // Credentials stay in sessionStorage (never in the URL), so refresh resumes the room.
   useEffect(() => {
@@ -140,22 +180,19 @@ export default function MultiGame() {
     if (!token || !roomCode) return;
     try {
       const next = await getMultiState(roomCode, token);
-      setState(next);
+      applyState(next);
       setLoadError("");
     } catch (cause) {
       if (
         cause instanceof ApiError &&
         (cause.status === 401 || cause.status === 403 || cause.status === 404)
       ) {
-        clearRoomCredentials(roomCode);
-        setCredentials(null);
-        setState(null);
-        setLoadError(cause.message);
+        clearRoom(roomCode, cause.message);
         return;
       }
       setLoadError(messageFrom(cause, "Could not load the room."));
     }
-  }, [roomCode, token]);
+  }, [applyState, clearRoom, roomCode, token]);
 
   useEffect(() => {
     if (!token || credentials === undefined) return;
@@ -206,7 +243,7 @@ export default function MultiGame() {
         const message = parseMultiMessage(parsed);
         if (!message) return;
         if (message.type === "state") {
-          setState(message.state);
+          applyState(message.state);
           if (message.state.status !== "active") {
             setBusy(false);
             setInput("");
@@ -215,6 +252,8 @@ export default function MultiGame() {
           setFeedback(
             message.points > 0 ? `${message.message} +${message.points} pts` : message.message,
           );
+          // Re-sync even after an error so clients cannot drift from the server.
+          void refreshState();
         } else {
           setFeedback(message.message);
           setBusy(false);
@@ -248,20 +287,27 @@ export default function MultiGame() {
       socket?.close();
       socketRef.current = null;
     };
-  }, [roomCode, token, refreshState]);
+  }, [applyState, refreshState, roomCode, token]);
 
-  // If the socket is down, HTTP polling keeps the room usable until it reconnects.
+  // A slow safety poll plus faster fallback polling while the socket is down.
   useEffect(() => {
-    if (!token || connection === "connected") return;
-    const timer = window.setInterval(() => void refreshState(), 3000);
+    if (!token) return;
+    const delay = connection === "connected" ? 8000 : 2500;
+    const timer = window.setInterval(() => void refreshState(), delay);
     return () => window.clearInterval(timer);
-  }, [token, connection, refreshState]);
+  }, [connection, refreshState, token]);
 
   useEffect(() => {
     if (status !== "active") return;
     const timer = window.setInterval(() => setNow(Date.now()), 100);
     return () => window.clearInterval(timer);
   }, [status]);
+
+  useEffect(() => {
+    if (state?.status === "active" && state.is_your_turn) {
+      inputRef.current?.focus();
+    }
+  }, [state?.is_your_turn, state?.round, state?.status]);
 
   useEffect(
     () => () => {
@@ -285,7 +331,7 @@ export default function MultiGame() {
     try {
       const result = await joinMultiRoom(code, name);
       saveRoomCredentials(result.code, { token: result.token, name });
-      setState(result.state);
+      applyState(result.state);
       setCredentials({ token: result.token, name });
       if (result.code !== routeCode) router.replace(`/game/multi/${result.code}`);
     } catch (cause) {
@@ -310,7 +356,7 @@ export default function MultiGame() {
     if (!token || !me?.is_host || busy) return;
     setBusy(true);
     try {
-      setState(await startMultiRoom(roomCode, token));
+      applyState(await startMultiRoom(roomCode, token));
     } catch (cause) {
       setFeedback(messageFrom(cause, "Could not start the game."));
     } finally {
@@ -334,6 +380,12 @@ export default function MultiGame() {
   function submitWord() {
     const word = input.trim();
     const socket = socketRef.current;
+    if (!state?.is_your_turn) {
+      setFeedback(
+        state?.current_turn ? `Wait for ${state.current_turn}'s turn.` : "Wait for your turn.",
+      );
+      return;
+    }
     if (
       !word ||
       status !== "active" ||
@@ -343,7 +395,7 @@ export default function MultiGame() {
       setFeedback("Reconnecting to the room…");
       return;
     }
-    socket.send(JSON.stringify({ type: "submit", word, round: state?.round ?? 0 }));
+    socket.send(JSON.stringify({ type: "submit", word, round: state.round }));
     setInput("");
   }
 
@@ -435,7 +487,6 @@ export default function MultiGame() {
     );
   }
 
-  const gameRemaining = secondsFromDeadline(state.ends_at, state.remaining_seconds, now);
   const wordRemaining = secondsFromDeadline(state.word_ends_at, state.word_remaining_seconds, now);
   const wordPercent = Math.min(
     100,
@@ -447,12 +498,28 @@ export default function MultiGame() {
       : connection === "reconnecting"
         ? "Reconnecting…"
         : "Connecting…";
-  const timer =
-    status === "waiting" ? null : (
-      <p className={`${styles.gameTimer} ${styles.multiTimer}`}>
-        {gameRemaining.toFixed(1)}
-      </p>
-    );
+  const roomHeader = (
+    <header className={styles.multiHeader}>
+      <h1 className={styles.roomTitle}>
+        Room <span>{roomCode}</span>
+      </h1>
+      <button className={styles.copyButton} onClick={() => void copyCode()}>
+        {copied ? "Copied!" : "Copy code"}
+      </button>
+      <span
+        className={`${styles.connectionBadge} ${
+          connection === "connected" ? styles.connectionOnline : styles.connectionOffline
+        }`}
+      >
+        {connectionLabel}
+      </span>
+    </header>
+  );
+  const turnLabel = state.is_your_turn
+    ? "Your turn"
+    : state.current_turn
+      ? `${state.current_turn}'s turn`
+      : "Waiting for the next turn";
 
   return (
     <main className={`${styles.game} ${styles.multiGame}`}>
@@ -463,111 +530,215 @@ export default function MultiGame() {
         ← Menu
       </button>
 
-      <header className={styles.multiHeader}>
-        <h1 className={styles.roomTitle}>
-          Room <span>{roomCode}</span>
-        </h1>
-        <button className={styles.copyButton} onClick={() => void copyCode()}>
-          {copied ? "Copied!" : "Copy code"}
-        </button>
-        <span
-          className={`${styles.connectionBadge} ${
-            connection === "connected" ? styles.connectionOnline : styles.connectionOffline
-          }`}
-        >
-          {connectionLabel}
-        </span>
-      </header>
+      {status === "active" ? (
+        <div className={styles.multiRoomLayout}>
+          <aside className={styles.multiLeftColumn}>
+            {roomHeader}
+            <GameRules compact />
+          </aside>
 
-      {status === "waiting" && (
-        <section className={styles.multiPanel}>
-          <h2>Waiting in the lobby</h2>
-          <p>Share the room code with friends. The host starts the game when everyone is ready.</p>
-          <h3 className={styles.sectionTitle}>Players</h3>
-          <ul className={styles.playerList}>
-            {state.players.map((player) => (
-              <PlayerRow key={player.name} player={player} />
-            ))}
-          </ul>
-          {me?.is_host ? (
-            <button
-              className={styles.gameResetButton}
-              onClick={() => void start()}
-              disabled={busy}
-            >
-              {busy ? "Starting…" : "Start game"}
-            </button>
-          ) : (
-            <p>Waiting for the host to start…</p>
-          )}
-        </section>
-      )}
-
-      {status === "active" && (
-        <div className={styles.multiLayout}>
           <div className={styles.multiMainColumn}>
-            {timer}
+            {mode === "coop" && (
+              <div className={styles.multiTimerWrap}>
+                <p className={`${styles.gameTimer} ${styles.multiTimer}`}>
+                  {secondsFromDeadline(state.ends_at, state.remaining_seconds, now).toFixed(1)}
+                </p>
+                <span className={styles.timerLabel}>Team time</span>
+              </div>
+            )}
+
             <section className={styles.gameMidContainer}>
-            <p className={styles.gameErrMsg} role="status" aria-live="polite">
-              {feedback}
-            </p>
+              <p
+                className={`${styles.turnBanner} ${
+                  state.is_your_turn ? styles.turnBannerMine : ""
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                {turnLabel}
+              </p>
 
-            <div className={styles.gameStats} aria-live="polite">
-              <div className={styles.gameStat}>
-                <span>Score/min</span>
-                <strong>{formatScore(me?.score_per_minute ?? 0)}</strong>
+              <p className={styles.gameErrMsg} role="status" aria-live="polite">
+                {feedback}
+              </p>
+
+              <div className={styles.gameStats} aria-live="polite">
+                {mode === "coop" ? (
+                  <>
+                    <div className={styles.gameStat}>
+                      <span>Team points</span>
+                      <strong>{state.team_points}</strong>
+                    </div>
+                    <div className={styles.gameStat}>
+                      <span>Your points</span>
+                      <strong>{me?.points ?? 0}</strong>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className={styles.gameStat}>
+                      <span>Score/min</span>
+                      <strong>{formatScore(me?.score_per_minute ?? 0)}</strong>
+                    </div>
+                    <div className={styles.gameStat}>
+                      <span>Points</span>
+                      <strong>{me?.points ?? 0}</strong>
+                    </div>
+                    <div className={styles.gameStat}>
+                      <span>Lives</span>
+                      <strong
+                        className={styles.lives}
+                        aria-label={`${me?.lives ?? 0} lives`}
+                      >
+                        {hearts(me?.lives ?? 0, maxLives)}
+                      </strong>
+                    </div>
+                  </>
+                )}
               </div>
-              <div className={styles.gameStat}>
-                <span>Points</span>
-                <strong>{me?.points ?? 0}</strong>
+
+              <SharedWord state={state} />
+
+              <div
+                className={styles.gameBarTrack}
+                role="progressbar"
+                aria-label="Time left for this word"
+                aria-valuemin={0}
+                aria-valuemax={state.settings.word_seconds}
+                aria-valuenow={Number(wordRemaining.toFixed(1))}
+              >
+                <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
               </div>
-              <div className={styles.gameStat}>
-                <span>Lives</span>
-                <strong className={styles.lives} aria-label={`${me?.lives ?? 0} lives`}>
-                  {hearts(me?.lives ?? 0)}
-                </strong>
-              </div>
-            </div>
 
-            <SharedWord state={state} />
-
-            <div
-              className={styles.gameBarTrack}
-              role="progressbar"
-              aria-label="Time left for this word"
-              aria-valuemin={0}
-              aria-valuemax={state.settings.word_seconds}
-              aria-valuenow={Number(wordRemaining.toFixed(1))}
-            >
-              <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
-            </div>
-
-            <form className={styles.answerForm} onSubmit={submit}>
-              <label className={styles.visuallyHidden} htmlFor="multi-answer">
-                Enter a word starting with the highlighted syllable
-              </label>
-              <input
-                id="multi-answer"
-                className={styles.gameNewWordContainer}
-                type="text"
-                autoComplete="off"
-                autoFocus
-                placeholder="Type a word and press Enter..."
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter") return;
-                  event.preventDefault();
-                  submitWord();
-                }}
-              />
-            </form>
-            <p className={styles.roundLabel}>Press Enter to submit · Round {state.round}</p>
+              <form className={styles.answerForm} onSubmit={submit}>
+                <label className={styles.visuallyHidden} htmlFor="multi-answer">
+                  Enter a word starting with the highlighted syllable
+                </label>
+                <input
+                  ref={inputRef}
+                  id="multi-answer"
+                  className={styles.gameNewWordContainer}
+                  type="text"
+                  autoComplete="off"
+                  placeholder={
+                    state.is_your_turn
+                      ? "Type a word and press Enter..."
+                      : `Waiting for ${state.current_turn ?? "the next player"}...`
+                  }
+                  value={input}
+                  disabled={!state.is_your_turn}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter") return;
+                    event.preventDefault();
+                    submitWord();
+                  }}
+                />
+              </form>
+              <p className={styles.roundLabel}>
+                {state.is_your_turn ? "Press Enter to submit" : "Your input unlocks on your turn"} ·
+                Round {state.round}
+              </p>
             </section>
           </div>
 
           <aside className={styles.multiPanel}>
-            <h2 className={styles.sectionTitle}>Leaderboard</h2>
+            <h2 className={styles.sectionTitle}>
+              {mode === "coop" ? "Team score" : "Leaderboard"}
+            </h2>
+            {mode === "coop" && (
+              <p className={styles.teamTotal}>Team total: {state.team_points} pts</p>
+            )}
+            <ol className={styles.leaderboard}>
+              {leaderboard.map((player) => (
+                <li
+                  key={player.name}
+                  className={`${styles.leaderRow} ${player.is_you ? styles.leaderYou : ""} ${
+                    player.is_your_turn ? styles.leaderTurn : ""
+                  }`}
+                >
+                  <span className={styles.leaderRank}>
+                    {player.name}
+                    {player.is_your_turn && (
+                      <span className={styles.turnBadge}>Turn</span>
+                    )}
+                  </span>
+                  <span className={styles.leaderScore}>
+                    {player.points} pts · {formatScore(player.score_per_minute)}/min
+                    {mode === "vs" && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <span className={styles.lives} aria-label={`${player.lives} lives`}>
+                          {hearts(player.lives, maxLives)}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ol>
+            <p className={styles.rulesNote}>
+              {mode === "coop"
+                ? "A timeout passes the same word to the next player. No lives."
+                : "Only a word timeout costs a life. The next player gets the same word."}
+            </p>
+          </aside>
+        </div>
+      ) : status === "waiting" ? (
+        <>
+          {roomHeader}
+          <section className={styles.multiPanel}>
+            <h2>Waiting in the lobby</h2>
+            <p>Share the room code with friends. The host starts when everyone is ready.</p>
+            <p className={styles.modeNote}>
+              {mode === "coop"
+                ? "Co-op: shared timer, team score, no lives."
+                : `VS: turn-based, ${maxLives} lives each, no overall timer.`}
+            </p>
+            <h3 className={styles.sectionTitle}>Players</h3>
+            <ul className={styles.playerList}>
+              {state.players.map((player) => (
+                <PlayerRow
+                  key={player.name}
+                  player={player}
+                  maxLives={maxLives}
+                  showLives={mode === "vs"}
+                />
+              ))}
+            </ul>
+            {me?.is_host ? (
+              <button
+                className={styles.gameResetButton}
+                onClick={() => void start()}
+                disabled={busy}
+              >
+                {busy ? "Starting…" : "Start game"}
+              </button>
+            ) : (
+              <p>Waiting for the host to start…</p>
+            )}
+          </section>
+        </>
+      ) : (
+        <>
+          {roomHeader}
+          <section className={styles.multiPanel}>
+            <h2>Game over</h2>
+            <p className={styles.winnerText}>
+              {mode === "coop"
+                ? `Team finished with ${state.team_points} points`
+                : `Winner: ${state.winner ?? "No one"}`}
+            </p>
+            <p className={styles.gameScore}>
+              Your score/min:{" "}
+              {formatScore(me?.final_score_per_minute ?? me?.score_per_minute ?? 0)}
+            </p>
+            <p className={styles.resultsDetail}>Your total score: {me?.points ?? 0}</p>
+            {mode === "coop" && (
+              <p className={styles.resultsDetail}>Team total: {state.team_points}</p>
+            )}
+            <h3 className={styles.sectionTitle}>Final results</h3>
             <ol className={styles.leaderboard}>
               {leaderboard.map((player) => (
                 <li
@@ -576,59 +747,26 @@ export default function MultiGame() {
                 >
                   <span className={styles.leaderRank}>{player.name}</span>
                   <span className={styles.leaderScore}>
-                    {player.points} pts · {formatScore(player.score_per_minute)}/min ·{" "}
-                    <span className={styles.lives} aria-label={`${player.lives} lives`}>
-                      {hearts(player.lives)}
-                    </span>
+                    Score/min:{" "}
+                    {formatScore(player.final_score_per_minute ?? player.score_per_minute)} ·
+                    Total score: {player.points}
                   </span>
                 </li>
               ))}
             </ol>
-            <p className={styles.rulesNote}>Only a word timeout costs a life. Wrong words do not.</p>
-          </aside>
-        </div>
-      )}
-
-      {status === "finished" && (
-        <>
-          {timer}
-          <section className={styles.multiPanel}>
-          <h2>Game over</h2>
-          <p className={styles.winnerText}>Winner: {state.winner ?? "No one"}</p>
-          <p className={styles.gameScore}>
-            Your score/min:{" "}
-            {formatScore(me?.final_score_per_minute ?? me?.score_per_minute ?? 0)}
-          </p>
-          <p className={styles.resultsDetail}>Your total score: {me?.points ?? 0}</p>
-          <h3 className={styles.sectionTitle}>Final results</h3>
-          <ol className={styles.leaderboard}>
-            {leaderboard.map((player) => (
-              <li
-                key={player.name}
-                className={`${styles.leaderRow} ${player.is_you ? styles.leaderYou : ""}`}
-              >
-                <span className={styles.leaderRank}>{player.name}</span>
-                <span className={styles.leaderScore}>
-                  Score/min:{" "}
-                  {formatScore(player.final_score_per_minute ?? player.score_per_minute)} · Total
-                  score: {player.points}
-                </span>
-              </li>
-            ))}
-          </ol>
-          <div className={styles.gameActions}>
-            {me?.is_host ? (
-              <button className={styles.gameResetButton} onClick={restart} disabled={busy}>
-                {busy ? "Restarting…" : "Play again in this room"}
+            <div className={styles.gameActions}>
+              {me?.is_host ? (
+                <button className={styles.gameResetButton} onClick={restart} disabled={busy}>
+                  {busy ? "Restarting…" : "Play again in this room"}
+                </button>
+              ) : (
+                <p className={styles.rulesNote}>Waiting for the host to start another game…</p>
+              )}
+              <button className={styles.secondaryButton} onClick={() => router.push("/game")}>
+                Back to menu
               </button>
-            ) : (
-              <p className={styles.rulesNote}>Waiting for the host to start another game…</p>
-            )}
-            <button className={styles.secondaryButton} onClick={() => router.push("/game")}>
-              Back to menu
-            </button>
-          </div>
-        </section>
+            </div>
+          </section>
         </>
       )}
     </main>

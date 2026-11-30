@@ -12,6 +12,7 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.layers import get_channel_layer
 
 from . import game_logic
+from .broadcast import room_group_name
 from .models import Room, RoomPlayer
 
 
@@ -23,7 +24,7 @@ _connection_counts: dict[tuple[str, str], int] = {}
 
 
 def _group_name(code: str) -> str:
-    return f"multi_{code}"
+    return room_group_name(code)
 
 
 def _load_player(code: str, token: str):
@@ -154,7 +155,10 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
 
         state = await database_sync_to_async(_refresh_and_serialize)(self.code)
         if state is not None:
-            await self._send_state(state[1])
+            await self.channel_layer.group_send(
+                self.group_name,
+                {"type": "room.state", "state": state[1]},
+            )
         await _ensure_ticker(self.code)
 
     async def disconnect(self, close_code) -> None:
@@ -167,6 +171,12 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
         if remaining <= 0:
             _connection_counts.pop(self.identity, None)
             await database_sync_to_async(_set_connected)(self.player_id, False)
+            state = await database_sync_to_async(_refresh_and_serialize)(self.code)
+            if state is not None:
+                await self.channel_layer.group_send(
+                    self.group_name,
+                    {"type": "room.state", "state": state[1]},
+                )
         else:
             _connection_counts[self.identity] = remaining
 
@@ -233,10 +243,16 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
         await self._send_state(event["state"])
 
     def _personalize(self, state: dict) -> dict:
+        current_turn = state.get("current_turn")
         return {
             **state,
+            "is_your_turn": current_turn == self.player_name,
             "players": [
-                {**player, "is_you": player["name"] == self.player_name}
+                {
+                    **player,
+                    "is_you": player["name"] == self.player_name,
+                    "is_your_turn": player["name"] == current_turn,
+                }
                 for player in state["players"]
             ],
         }
