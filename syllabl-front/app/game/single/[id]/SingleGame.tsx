@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, useRef, type FormEvent } from "react";
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
@@ -44,6 +44,14 @@ export default function SingleGame() {
     setFeedbackKind(kind);
   }, []);
 
+  //Autofocus input box
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (status === "active" && !busy) {
+      inputRef.current?.focus();
+    }
+  }, [status, busy, state?.word]);
+
   // Load the session. Each tab/device gets its own id, so games never interfere.
   useEffect(() => {
     if (!id) return;
@@ -73,8 +81,10 @@ export default function SingleGame() {
 
     const timer = window.setInterval(() => {
       if (cancelled) return;
-      const remaining = Math.max(0, 3 - Math.floor((Date.now() - startedAt) / 1000));
-      setCountdown(remaining);
+
+      const remaining = Math.max(0, 3 - (Date.now() - startedAt) / 1000);
+      setCountdown(Number(remaining.toFixed(1)));
+
       if (remaining > 0) return;
 
       window.clearInterval(timer);
@@ -88,7 +98,7 @@ export default function SingleGame() {
         .catch((cause: unknown) => {
           if (!cancelled) setLoadError(messageFrom(cause, "Could not start the game."));
         });
-    }, 100);
+    }, 50);
 
     return () => {
       cancelled = true;
@@ -110,17 +120,17 @@ export default function SingleGame() {
         }
       }
     };
-    const timer = window.setInterval(() => void poll(), 1000);
+    const timer = window.setInterval(() => void poll(), 250);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [id, status]);
 
-  // Smooth local countdown based on the server deadlines.
+  // Smooth per word countdown
   useEffect(() => {
     if (status !== "active") return;
-    const timer = window.setInterval(() => setNow(Date.now()), 100);
+    const timer = window.setInterval(() => setNow(Date.now()), 10);
     return () => window.clearInterval(timer);
   }, [status]);
 
@@ -267,7 +277,7 @@ export default function SingleGame() {
           aria-label="Time left for this word"
           aria-valuemin={0}
           aria-valuemax={state.settings.word_seconds}
-          aria-valuenow={Number(wordRemaining.toFixed(1))}
+          aria-valuenow={Number(wordRemaining.toFixed(3))}
         >
           <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
         </div>
@@ -277,6 +287,7 @@ export default function SingleGame() {
             Enter a word starting with the highlighted syllable
           </label>
           <input
+            ref={inputRef}
             id="single-answer"
             className={styles.gameNewWordContainer}
             type="text"
@@ -287,9 +298,6 @@ export default function SingleGame() {
             disabled={status !== "active" || busy}
             onChange={(event) => setInput(event.target.value)}
           />
-          <button className={styles.gameResetButton} type="submit" disabled={status !== "active" || busy}>
-            Submit
-          </button>
         </form>
 
         {state.settings.show_reset && (

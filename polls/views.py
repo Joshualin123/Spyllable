@@ -24,9 +24,9 @@ def check_word(request):
     initial = str(data.get("initial_word", "")).strip().lower()
     u_input = str(data.get("input_word", "")).strip().lower()
 
-    from .dictionary import CHECK_DICT
+    from .database import get_check_syllables
+    syllables = get_check_syllables(initial)
 
-    syllables = CHECK_DICT.get(initial)
     if syllables is None:
         return JsonResponse({"message": "Invalid previous word"})
 

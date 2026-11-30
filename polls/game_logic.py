@@ -10,30 +10,30 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 
-from .dictionary import CHECK_DICT, START_DICT
+from .database import (
+    get_check_syllables,
+    get_start_syllables,
+    get_random_start_word
+)
 
-
-START_WORDS = list(START_DICT.keys())
 MAX_PLAYERS_PER_ROOM = 8
 ROOM_CODE_LENGTH = 6
 
 
-def random_word() -> tuple[str, list[str]]:
-    word = random.choice(START_WORDS)
-    return word, list(START_DICT[word])
-
+def random_word() -> tuple[str, list[str]] | None:
+    return get_random_start_word()
 
 def score_answer(syllables: list[str], submitted_word: str) -> tuple[str, int]:
-    """Validate a word against the previous word's final syllable.
+    """Validate a word against the previous word's final syllable."""
 
-    Returns a message and the points earned (zero when the answer is invalid).
-    """
     word = (submitted_word or "").strip().lower()
 
     if not word:
         return "Word cannot be empty", 0
 
-    if word not in CHECK_DICT:
+    word_syllables = get_check_syllables(word)
+
+    if word_syllables is None:
         return "Invalid Word", 0
 
     required_syllable = syllables[-1].lower()
@@ -41,11 +41,9 @@ def score_answer(syllables: list[str], submitted_word: str) -> tuple[str, int]:
     if not word.startswith(required_syllable):
         return "-".join(syllables), 0
 
-    # A point per letter in the syllable reused, plus one per syllable answered.
-    points = len(required_syllable) + len(CHECK_DICT[word])
+    points = len(required_syllable) + len(word_syllables)
 
-    # If the required syllable is itself a word, answering is worth one point.
-    if required_syllable in CHECK_DICT:
+    if required_syllable in word_syllables:
         points = 1
 
     return "Valid", points

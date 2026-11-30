@@ -299,7 +299,7 @@ export default function MultiGame() {
 
   useEffect(() => {
     if (status !== "active") return;
-    const timer = window.setInterval(() => setNow(Date.now()), 100);
+    const timer = window.setInterval(() => setNow(Date.now()), 10);
     return () => window.clearInterval(timer);
   }, [status]);
 
@@ -605,7 +605,7 @@ export default function MultiGame() {
                 aria-label="Time left for this word"
                 aria-valuemin={0}
                 aria-valuemax={state.settings.word_seconds}
-                aria-valuenow={Number(wordRemaining.toFixed(1))}
+                aria-valuenow={Number(wordRemaining.toFixed(3))}
               >
                 <div className={styles.gameBar} style={{ width: `${wordPercent}%` }} />
               </div>
