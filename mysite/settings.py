@@ -31,6 +31,7 @@ SECRET_KEY = 'django-insecure-lql9w9uf16ti29flio4komzl^)1oy7=m_h*35e)xcp+n&5_9#v
 DEBUG = os.environ.get("DEBUG", "False") == "True" 
 
 RENDER_HOSTNAME = os.environ.get('RENDER_EXTERNAL_HOSTNAME', 'syllabl.onrender.com')
+FRONTEND_ORIGIN = 'https://www.playsyllabl.net'
 
 ALLOWED_HOSTS = [
     RENDER_HOSTNAME,
