@@ -44,13 +44,13 @@ ALLOWED_HOSTS = [
 CORS_ALLOWED_ORIGINS = [
     'http://localhost:3000',
     'https://syllabl-alpha.vercel.app',
-    'playsyllabl.net'
+    'https://www.playsyllabl.net'
 ]
 
 CSRF_TRUSTED_ORIGINS = [
     'http://localhost:3000',
     'https://syllabl-alpha.vercel.app',
-    'playsyllabl.net'
+    'https://www.playsyllabl.net'
 ]
 
 
