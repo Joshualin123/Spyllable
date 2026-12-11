@@ -28,7 +28,7 @@ application = ProtocolTypeRouter(
         "http": django_asgi_app,
         "websocket": OriginValidator(
             URLRouter(websocket_urlpatterns),
-            [settings.FRONTEND_ORIGIN, "http://localhost:3000"],
+            [settings.FRONTEND_ORIGIN, "http://localhost:3000", 'https://syllabl-alpha.vercel.app'],
         ),
     }
 )
