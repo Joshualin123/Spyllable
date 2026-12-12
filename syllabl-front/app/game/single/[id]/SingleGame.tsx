@@ -55,6 +55,18 @@ function messageFrom(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function wordSecondsLeft(
+  hold: Hold | null,
+  wordEndsAt: number | null,
+  wordSeconds: number,
+  now: number,
+): number {
+  if (hold?.kind === "timeout") return 0;
+  if (hold?.kind === "submit") return hold.remaining;
+  if (wordEndsAt == null) return wordSeconds;
+  return Math.max(0, (wordEndsAt - now) / 1000);
+}
+
 export default function SingleGame() {
   const params = useParams<{ id: string }>();
   const id = params.id;
@@ -238,7 +250,7 @@ export default function SingleGame() {
     return () => window.clearInterval(timer);
   }, [status]);
 
-  // Start a full word clock only after this word is on screen, then tell the server.
+  // wait til word appears before starting game clock.
   // The game clock stays held until that call returns, because arming is what gives
   // the waiting time back on the server; releasing it any earlier would show the
   // clock dip during the wait and then jump back up.
@@ -260,6 +272,7 @@ export default function SingleGame() {
       .finally(() => setGameClockHold(null));
   }, [applyServerState, hold, id, state]);
 
+  //when word expires
   const expireWord = useCallback(async () => {
     if (!id || expiringRef.current || busyRef.current) return;
     const round = state?.round;
@@ -267,6 +280,7 @@ export default function SingleGame() {
     expiringRef.current = true;
     markBusy(true);
     clockKeyRef.current = "";
+    setInput("");
     setWordEndsAt(null);
     setGameClockHold(gameRemainingRef.current);
     setHold({ kind: "timeout" });
@@ -415,20 +429,18 @@ export default function SingleGame() {
           state.remaining_seconds,
           now - serverOffset,
         );
-  const wordRemaining =
-    hold?.kind === "timeout"
-      ? 0
-      : hold?.kind === "submit"
-        ? hold.remaining
-        : wordEndsAt == null
-          ? state.settings.word_seconds
-          : Math.max(0, (wordEndsAt - now) / 1000);
+  const wordRemaining = wordSecondsLeft(
+    hold,
+    wordEndsAt,
+    state.settings.word_seconds,
+    now,
+  );
   const wordPercent = Math.min(
     100,
     Math.max(0, (wordRemaining / Math.max(1, state.settings.word_seconds)) * 100),
   );
   const liveScore = formatScore(
-    finished ? state.final_score_per_minute ?? state.score_per_minute : state.score_per_minute,
+    finished ? (state.final_score_per_minute ?? state.score_per_minute) : state.score_per_minute,
   );
 
   return (
@@ -570,7 +582,11 @@ export default function SingleGame() {
           <p className={styles.gameScore}>Score/min: {liveScore}</p>
           <p className={styles.resultsDetail}>Total score: {state.points}</p>
           <div className={styles.gameActions}>
-            <button className={styles.gameResetButton} onClick={() => void playAgain()} disabled={busy}>
+            <button
+              className={styles.gameResetButton}
+              onClick={() => void playAgain()}
+              disabled={busy}
+            >
               {busy ? "Starting…" : "Play again"}
             </button>
             <button className={styles.secondaryButton} onClick={() => router.push("/game")}>

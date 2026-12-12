@@ -11,9 +11,7 @@ export function UsedWords({ words }: { words: string[] }) {
     <>
       <h2 className={styles.sectionTitle}>Used words</h2>
       <p className={styles.usedWordsNote}>
-        {played.length === 0
-          ? "No words submitted yet"
-          : `${played.length} submitted · no repeats`}
+        {played.length === 0 ? "No words submitted yet" : `${played.length} submitted · no repeats`}
       </p>
       {played.length > 0 && (
         <ul className={styles.usedWordsList} aria-label="Words already used">

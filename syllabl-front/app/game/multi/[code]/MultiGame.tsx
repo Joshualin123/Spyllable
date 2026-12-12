@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
 import LoadingScreen from "../../../components/LoadingScreen";
@@ -165,10 +158,7 @@ export default function MultiGame() {
 
   const token = credentials?.token ?? null;
   const roomCode = state?.code ?? routeCode;
-  const me = useMemo(
-    () => state?.players.find((player) => player.is_you) ?? null,
-    [state],
-  );
+  const me = useMemo(() => state?.players.find((player) => player.is_you) ?? null, [state]);
   const leaderboard = useMemo(
     () => [...(state?.players ?? [])].sort((a, b) => b.points - a.points),
     [state],
@@ -196,10 +186,7 @@ export default function MultiGame() {
       window.clearTimeout(teamHoldTimerRef.current);
     }
     // Never leave the clock frozen if the arm broadcast never arrives.
-    teamHoldTimerRef.current = window.setTimeout(
-      releaseTeamClockHold,
-      TEAM_HOLD_LIMIT_MS,
-    );
+    teamHoldTimerRef.current = window.setTimeout(releaseTeamClockHold, TEAM_HOLD_LIMIT_MS);
   }, [releaseTeamClockHold]);
 
   // Central state application keeps every transport (WS, REST, reconnect) in sync
@@ -556,7 +543,13 @@ export default function MultiGame() {
       });
       return;
     }
-    if (!word || status !== "active" || holdRef.current || !socket || socket.readyState !== WebSocket.OPEN) {
+    if (
+      !word ||
+      status !== "active" ||
+      holdRef.current ||
+      !socket ||
+      socket.readyState !== WebSocket.OPEN
+    ) {
       if (!socket || socket.readyState !== WebSocket.OPEN) {
         setFeedback({ text: "Reconnecting to the room…", kind: "error" });
       }
@@ -585,10 +578,7 @@ export default function MultiGame() {
 
   if (credentials === undefined) {
     return (
-      <LoadingScreen
-        label="Loading the room…"
-        detail="Checking your saved spot in the lobby"
-      />
+      <LoadingScreen label="Loading the room…" detail="Checking your saved spot in the lobby" />
     );
   }
 
@@ -641,10 +631,7 @@ export default function MultiGame() {
   if (!state) {
     if (!loadError) {
       return (
-        <LoadingScreen
-          label="Connecting to the room…"
-          detail="Syncing the latest game state"
-        />
+        <LoadingScreen label="Connecting to the room…" detail="Syncing the latest game state" />
       );
     }
 
@@ -778,10 +765,7 @@ export default function MultiGame() {
                     </div>
                     <div className={styles.gameStat}>
                       <span>Lives</span>
-                      <strong
-                        className={styles.lives}
-                        aria-label={`${me?.lives ?? 0} lives`}
-                      >
+                      <strong className={styles.lives} aria-label={`${me?.lives ?? 0} lives`}>
                         {hearts(me?.lives ?? 0, maxLives)}
                       </strong>
                     </div>
@@ -870,9 +854,7 @@ export default function MultiGame() {
                 >
                   <span className={styles.leaderRank}>
                     {player.name}
-                    {player.is_your_turn && (
-                      <span className={styles.turnBadge}>Turn</span>
-                    )}
+                    {player.is_your_turn && <span className={styles.turnBadge}>Turn</span>}
                   </span>
                   <span className={styles.leaderScore}>
                     {player.points} pts · {formatScore(player.score_per_minute)}/min
@@ -889,9 +871,7 @@ export default function MultiGame() {
                 </li>
               ))}
             </ol>
-            {state.settings.reuse_words === false && (
-              <UsedWords words={state.used_words ?? []} />
-            )}
+            {state.settings.reuse_words === false && <UsedWords words={state.used_words ?? []} />}
             <p className={styles.rulesNote}>
               {mode === "coop"
                 ? "A timeout passes the same word to the next player. No lives."
@@ -945,8 +925,7 @@ export default function MultiGame() {
                 : `Winner: ${state.winner ?? "No one"}`}
             </p>
             <p className={styles.gameScore}>
-              Your score/min:{" "}
-              {formatScore(me?.final_score_per_minute ?? me?.score_per_minute ?? 0)}
+              Your score/min: {formatScore(me?.final_score_per_minute ?? me?.score_per_minute ?? 0)}
             </p>
             <p className={styles.resultsDetail}>Your total score: {me?.points ?? 0}</p>
             {mode === "coop" && (

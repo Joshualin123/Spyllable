@@ -73,8 +73,7 @@ export default function Game() {
   const resetModifier = showReset ? 1 : 1.1;
   // Never dealing the same word twice is harder, so those games pay 1.3×.
   const reuseModifier = reuseWords ? 1 : 1.3;
-  const totalModifier =
-    wordModifier * highlightModifier * resetModifier * reuseModifier;
+  const totalModifier = wordModifier * highlightModifier * resetModifier * reuseModifier;
 
   async function playSolo() {
     setError("");
@@ -227,9 +226,7 @@ export default function Game() {
               value={lives}
               onChange={(event) => setLives(Number(event.target.value))}
             />
-            <p className={styles.multiplierNote}>
-              Only a word-timer timeout removes a life.
-            </p>
+            <p className={styles.multiplierNote}>Only a word-timer timeout removes a life.</p>
           </div>
         )}
 

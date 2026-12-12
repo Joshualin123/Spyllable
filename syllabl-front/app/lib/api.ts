@@ -183,7 +183,10 @@ async function requireCurrentBackend<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-async function request(path: string, init?: RequestInit): Promise<{ response: Response; body: unknown }> {
+async function request(
+  path: string,
+  init?: RequestInit,
+): Promise<{ response: Response; body: unknown }> {
   let response: Response;
   try {
     response = await fetch(endpoint(path), init);
@@ -240,8 +243,10 @@ export async function submitSingleAnswer(
   );
 
   if (!response.ok) {
-    const resume = isRecord(body) && typeof body.resume_seconds === "number" ? body.resume_seconds : 0;
-    const state = isRecord(body) && isRecord(body.state) ? (body.state as unknown as SingleState) : null;
+    const resume =
+      isRecord(body) && typeof body.resume_seconds === "number" ? body.resume_seconds : 0;
+    const state =
+      isRecord(body) && isRecord(body.state) ? (body.state as unknown as SingleState) : null;
     return {
       ok: false,
       message: errorMessage(body, "That word is not valid."),
@@ -332,7 +337,9 @@ export function parseMultiMessage(raw: unknown): MultiServerMessage | null {
 
   switch (raw.type) {
     case "state":
-      return isRecord(raw.state) ? { type: "state", state: raw.state as unknown as MultiState } : null;
+      return isRecord(raw.state)
+        ? { type: "state", state: raw.state as unknown as MultiState }
+        : null;
     case "answer_result":
       return {
         type: "answer_result",
@@ -397,7 +404,10 @@ export function clearRoomCredentials(code: string): void {
 }
 
 /** How far the local clock is ahead of the server clock, including one-way delay. */
-export function serverClockOffset(serverNow: string | null | undefined, receivedAt = Date.now()): number {
+export function serverClockOffset(
+  serverNow: string | null | undefined,
+  receivedAt = Date.now(),
+): number {
   if (!serverNow) return 0;
   const parsed = Date.parse(serverNow);
   if (!Number.isFinite(parsed)) return 0;

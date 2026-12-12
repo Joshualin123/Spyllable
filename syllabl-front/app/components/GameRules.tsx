@@ -14,18 +14,17 @@ export function GameRules({ compact = false }: GameRulesProps) {
         <li>Names of people, countries, places, and brands are not valid.</li>
         <li>Solo: score as many words as you can before the game timer ends.</li>
         <li>
-          Co-op: take turns, share one team timer and one team score. A missed
-          word passes to the next player and nobody loses a life.
+          Co-op: take turns, share one team timer and one team score. A missed word passes to the
+          next player and nobody loses a life.
         </li>
         <li>
-          VS: no overall game timer. Turns rotate and each player starts with the
-          room&apos;s lives. Only a word-timer timeout costs a life, and the next
-          player must answer the same word.
+          VS: no overall game timer. Turns rotate and each player starts with the room&apos;s lives.
+          Only a word-timer timeout costs a life, and the next player must answer the same word.
         </li>
       </ol>
       <p className={styles.note}>
-        Invalid words only show an error. In multiplayer, wait for the “Your
-        turn” banner before typing.
+        Invalid words only show an error. In multiplayer, wait for the “Your turn” banner before
+        typing.
       </p>
     </section>
   );

@@ -12,7 +12,6 @@ const rubikSprayPaint = Rubik_Spray_Paint({
 });
 
 export default function Home() {
-
   const [showRules, setShowRules] = useState(true);
   const [leaving, setLeaving] = useState(false);
   const router = useRouter();
@@ -29,37 +28,40 @@ export default function Home() {
   }
 
   return (
-      <main className='home' aria-busy={leaving}>
-        <div className='home-mid-container'>
-          <h1 className={`home-title ${rubikSprayPaint.className}`}>
-            Sy
-            <span className="logo-dot">·</span>
-            lla
-            <span className="logo-dot">·</span>
-            bl
-            <span className="logo-dot">.</span>
-            io
-          </h1>
-          <div className='home-mid-bottom-container'>
-            <button className='home-start-button' onClick={play} disabled={leaving}>
-              Play
-            </button>
-            <button
-              className='home-rules-button'
-              onClick={() => setShowRules((open) => !open)}
-              aria-expanded={showRules}
-              disabled={leaving}
-            >
-              {showRules ? "Hide rules" : "Show rules"}
-            </button>
-          </div>
-          {showRules && <GameRules />}
+    <main className="home" aria-busy={leaving}>
+      <div className="home-mid-container">
+        <h1 className={`home-title ${rubikSprayPaint.className}`}>
+          Sy
+          <span className="logo-dot">·</span>
+          lla
+          <span className="logo-dot">·</span>
+          bl
+          <span className="logo-dot">.</span>
+          io
+        </h1>
+        <div className="home-mid-bottom-container">
+          <button className="home-start-button" onClick={play} disabled={leaving}>
+            Play
+          </button>
+          <button
+            className="home-rules-button"
+            onClick={() => setShowRules((open) => !open)}
+            aria-expanded={showRules}
+            disabled={leaving}
+          >
+            {showRules ? "Hide rules" : "Show rules"}
+          </button>
         </div>
-        {leaving && (
-          <div className={styles.loadingOverlay}>
-            <LoadingIndicator label="Opening game settings…" detail="This can take a moment the first time" />
-          </div>
-        )}
-      </main>
+        {showRules && <GameRules />}
+      </div>
+      {leaving && (
+        <div className={styles.loadingOverlay}>
+          <LoadingIndicator
+            label="Opening game settings…"
+            detail="This can take a moment the first time"
+          />
+        </div>
+      )}
+    </main>
   );
 }
