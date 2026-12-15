@@ -13,9 +13,16 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Sy·lla·bl – Multiplayer Syllable Word Game",
+  metadataBase: new URL("https://www.playsyllabl.net"),
+
+  title: "Sy·lla·bl – Free Multiplayer Syllable Word Game",
+
   description:
     "Play Sy·lla·bl, a free multiplayer syllable word-chain game. Challenge yourself in Solo, compete with friends in VS, or work together in Co-op.",
+
+  alternates: {
+    canonical: "/",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -23,6 +23,7 @@
   display: flex;
   justify-content: center;
   align-items: center;
+  align-items: safe center;
 
   background:
     radial-gradient(
@@ -220,6 +221,62 @@
   pointer-events: none;
 }
 
+/* Home about section */
+
+.home-about {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 1.25rem 1.35rem;
+  border: 1px solid var(--border-color);
+  border-radius: 20px;
+  background: #171b2ecc;
+  color: var(--text-color);
+  text-align: left;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.home-about p {
+  margin: 0.65rem 0 0;
+}
+
+.home-about-title {
+  margin: 0;
+  color: var(--accent-color);
+  font-size: clamp(1.15rem, 2vw, 1.45rem);
+  font-weight: 800;
+}
+
+.home-about-heading {
+  margin: 1.15rem 0 0;
+  color: var(--secondary-accent);
+  font-size: 1rem;
+  font-weight: 800;
+}
+
+.home-about-modes {
+  margin: 0.5rem 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.home-about-modes dt {
+  font-weight: 800;
+}
+
+.home-about-modes dd {
+  margin: 0.1rem 0 0;
+}
+
+.home-about-list {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
 /* Mobile adjustments */
 
 @media (max-width: 600px) {
@@ -233,6 +290,12 @@
 
   .home-start-button {
     padding: 0.85rem 2.5rem;
+  }
+
+  .home-about {
+    padding: 1rem;
+    border-radius: 16px;
+    font-size: 0.86rem;
   }
 
   .home-info-pop-up {
