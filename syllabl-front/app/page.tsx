@@ -36,8 +36,6 @@ export default function Home() {
           lla
           <span className="logo-dot">·</span>
           bl
-          <span className="logo-dot">.</span>
-          io
         </h1>
         <div className="home-mid-bottom-container">
           <button className="home-start-button" onClick={play} disabled={leaving}>
