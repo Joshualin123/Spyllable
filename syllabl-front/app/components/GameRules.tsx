@@ -9,6 +9,8 @@ export function GameRules({ compact = false }: GameRulesProps) {
     <section className={`${styles.rules} ${compact ? styles.compact : ""}`}>
       <h2 className={styles.title}>How to play</h2>
       <p className={styles.lead}>Read this before you start.</p>
+
+      <li>Disclaimer: This website currently uses free hosting. There may be up to 50 seconds of delay when starting a game if no one has used the website recently.</li>
       <ol className={styles.list}>
         <li>Type a word that begins with the last syllable of the word shown.</li>
         <li>Names of people, countries, places, and brands are not valid.</li>
