@@ -16,6 +16,11 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')
 # Initialise Django before importing anything that touches models.
 django_asgi_app = get_asgi_application()
 
+if os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"):
+    from django.core.management import call_command
+
+    call_command("migrate", interactive=False, verbosity=0)
+
 from channels.routing import ProtocolTypeRouter, URLRouter  # noqa: E402
 from channels.security.websocket import OriginValidator  # noqa: E402
 from django.conf import settings  # noqa: E402

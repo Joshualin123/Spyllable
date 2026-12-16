@@ -88,6 +88,15 @@
 
 /* Start button */
 
+.home-disclaimer {
+  margin: 0;
+  max-width: 36rem;
+  color: var(--muted-color);
+  font-size: 0.85rem;
+  line-height: 1.4;
+  text-align: center;
+}
+
 .home-start-button {
   box-sizing: border-box;
   border: 2px solid transparent;

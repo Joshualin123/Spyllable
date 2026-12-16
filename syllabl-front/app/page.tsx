@@ -20,6 +20,10 @@ export default function Home() {
         </h1>
         <div className="home-mid-bottom-container">
           <PlayButton />
+          <p className="home-disclaimer">
+            Disclaimer: This site uses free hosting. It can have a delay of up to 50 seconds after
+            the site has been inactive.
+          </p>
           <HomeAbout />
         </div>
       </div>
