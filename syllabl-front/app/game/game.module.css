@@ -681,6 +681,53 @@
   overflow-wrap: anywhere;
 }
 
+.usedWordsBar {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 1rem 1.25rem;
+  background: var(--panel-color);
+  border: 1px solid var(--border-color);
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.usedWordsBarContent {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.usedWordsBarHead {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.15rem;
+  text-align: center;
+}
+
+.usedWordsBar .sectionTitle {
+  align-self: center;
+  margin: 0;
+}
+
+.usedWordsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
+  gap: 0.5rem;
+  max-height: 12rem;
+  padding: 0;
+  overflow-y: auto;
+}
+
+.usedWordsGrid .usedWord {
+  text-align: center;
+}
+
 @media (max-width: 600px) {
   /* Phones stack the single-player game: timer, stats, board, used words. */
   .singleGame {
@@ -1478,12 +1525,13 @@ button:disabled {
   color: var(--accent-color);
 }
 
-.leaderTurn {
+.leaderRow.leaderTurn {
   border-color: var(--accent-color);
   background: #a7f3d01a;
+  box-shadow: 0 0 0 2px #a7f3d026;
 }
 
-.turnBadge {
+.firstBadge {
   margin-left: 0.45rem;
   padding: 0.1rem 0.4rem;
   border-radius: 999px;
@@ -1508,8 +1556,8 @@ button:disabled {
   text-align: left;
 }
 
-.leaderYou {
-  border-color: var(--accent-color);
+.leaderYou .leaderRank {
+  color: var(--accent-color);
 }
 
 .leaderRank {
@@ -1528,6 +1576,31 @@ button:disabled {
   margin: 0;
   color: var(--muted-color);
   font-size: 0.85rem;
+}
+
+.wordPrompt {
+  margin: 0;
+  color: var(--muted-color);
+  font-size: clamp(0.95rem, 1.8vw, 1.1rem);
+  font-weight: 700;
+  text-align: center;
+}
+
+.wordPrompt strong {
+  color: var(--accent-color);
+  font-size: 1.1em;
+}
+
+.typingLine {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 1.25rem;
+  margin: 0;
+  color: var(--secondary-accent);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .winnerText {

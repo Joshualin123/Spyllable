@@ -276,6 +276,19 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
                 )
             return
 
+        if message_type == "typing":
+            text = str(payload.get("text") or "")[:100]
+            await self.channel_layer.group_send(
+                self.group_name,
+                {
+                    "type": "room.typing",
+                    "name": self.player_name,
+                    "text": text,
+                    "round": payload.get("round"),
+                },
+            )
+            return
+
         if message_type != "submit":
             await self._send_error("Unknown message type")
             return
@@ -310,6 +323,18 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
 
     async def room_state(self, event) -> None:
         await self._send_state(event["state"])
+
+    async def room_typing(self, event) -> None:
+        await self.send(
+            json.dumps(
+                {
+                    "type": "typing",
+                    "name": event["name"],
+                    "text": event["text"],
+                    "round": event["round"],
+                }
+            )
+        )
 
     def _personalize(self, state: dict) -> dict:
         current_turn = state.get("current_turn")

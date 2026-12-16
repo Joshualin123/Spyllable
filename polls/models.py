@@ -46,6 +46,7 @@ class Room(models.Model):
     word = models.CharField(max_length=100)
     syllables = models.JSONField(default=list)
     used_words = models.JSONField(default=list, blank=True)
+    failed_players = models.JSONField(default=list, blank=True)
     round = models.PositiveIntegerField(default=0)
     turn_index = models.PositiveSmallIntegerField(default=0)
     status = models.CharField(

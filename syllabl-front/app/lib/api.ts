@@ -81,6 +81,7 @@ export interface MultiState {
   code: string;
   status: GameStatus;
   mode: MultiMode;
+  started_at?: string | null;
   settings: MultiSettings;
   word: string;
   syllables: string[];
@@ -105,6 +106,7 @@ export interface MultiState {
 export type MultiServerMessage =
   | { type: "state"; state: MultiState }
   | { type: "answer_result"; message: string; points: number }
+  | { type: "typing"; name: string; text: string; round: number | null }
   | { type: "error"; message: string };
 
 export interface RoomCredentials {
@@ -345,6 +347,13 @@ export function parseMultiMessage(raw: unknown): MultiServerMessage | null {
         type: "answer_result",
         message: typeof raw.message === "string" ? raw.message : "",
         points: typeof raw.points === "number" ? raw.points : 0,
+      };
+    case "typing":
+      return {
+        type: "typing",
+        name: typeof raw.name === "string" ? raw.name : "",
+        text: typeof raw.text === "string" ? raw.text : "",
+        round: typeof raw.round === "number" ? raw.round : null,
       };
     case "error":
       return {

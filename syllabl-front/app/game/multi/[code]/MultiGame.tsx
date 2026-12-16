@@ -37,6 +37,8 @@ const RECONNECT_MAX_MS = 10_000;
 const MAX_BACKOFF_DOUBLINGS = 4;
 /** Longest the team clock may wait for the server's waiting-time give-back. */
 const TEAM_HOLD_LIMIT_MS = 5000;
+/** Countdown shown on every client before the first word becomes playable. */
+const START_COUNTDOWN_SECONDS = 3;
 
 const CONNECTION_LABEL: Record<Connection, string> = {
   connected: "Connected",
@@ -140,6 +142,11 @@ export default function MultiGame() {
   // waiting time back when the word is armed, so holding the value from before
   // the wait keeps the clock from dipping and then jumping back up.
   const [teamClockHold, setTeamClockHold] = useState<number | null>(null);
+  const [typingPreview, setTypingPreview] = useState<{
+    name: string;
+    text: string;
+    round: number | null;
+  } | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const stateRef = useRef<MultiState | null>(null);
@@ -166,6 +173,15 @@ export default function MultiGame() {
   const status = state?.status;
   const mode = state?.mode ?? "vs";
   const maxLives = state?.settings.lives ?? 3;
+  const startDeadline = state?.started_at ? Date.parse(state.started_at) : NaN;
+  const countdownRaw = Number.isFinite(startDeadline)
+    ? (startDeadline - (now - serverOffset)) / 1000
+    : 0;
+  const countdownLeft =
+    status === "active"
+      ? Math.min(START_COUNTDOWN_SECONDS, Math.max(0, countdownRaw))
+      : 0;
+  const countingDown = countdownLeft > 0;
 
   const releaseTeamClockHold = useCallback(() => {
     if (teamHoldTimerRef.current !== undefined) {
@@ -208,6 +224,7 @@ export default function MultiGame() {
       previous.current_turn !== next.current_turn;
     if (changedTurn) {
       setInput("");
+      setTypingPreview(null);
       clockKeyRef.current = "";
       setWordEndsAt(null);
       holdRef.current = null;
@@ -315,6 +332,13 @@ export default function MultiGame() {
               setInput("");
             }
             return;
+          case "typing":
+            setTypingPreview({
+              name: message.name,
+              text: message.text,
+              round: message.round,
+            });
+            return;
           case "answer_result": {
             const earned = message.points > 0;
             setFeedback({
@@ -414,7 +438,7 @@ export default function MultiGame() {
   // The player whose turn it is starts a full clock when the word appears.
   // Everyone else follows the shared server deadline.
   useEffect(() => {
-    if (!state || state.status !== "active" || !state.is_your_turn || hold) return;
+    if (!state || state.status !== "active" || !state.is_your_turn || hold || countingDown) return;
     const key = `${state.round}:${state.current_turn}:${state.word}`;
     if (clockKeyRef.current === key) return;
     clockKeyRef.current = key;
@@ -436,10 +460,17 @@ export default function MultiGame() {
       startTeamClockHold();
       socket.send(JSON.stringify({ type: "arm", round: state.round }));
     }
-  }, [hold, startTeamClockHold, state]);
+  }, [countingDown, hold, startTeamClockHold, state]);
 
   useEffect(() => {
-    if (!state?.is_your_turn || wordEndsAt == null || hold || status !== "active") return;
+    if (
+      !state?.is_your_turn ||
+      wordEndsAt == null ||
+      hold ||
+      status !== "active" ||
+      countingDown
+    )
+      return;
     const round = state.round;
     const delay = Math.max(0, wordEndsAt - Date.now());
     const timer = window.setTimeout(() => {
@@ -454,13 +485,26 @@ export default function MultiGame() {
       }
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [hold, startTeamClockHold, state?.is_your_turn, state?.round, status, wordEndsAt]);
+  }, [
+    countingDown,
+    hold,
+    startTeamClockHold,
+    state?.is_your_turn,
+    state?.round,
+    status,
+    wordEndsAt,
+  ]);
 
   useEffect(() => {
-    if (state?.status === "active" && state.is_your_turn) {
-      inputRef.current?.focus();
+    if (
+      state?.status === "active" &&
+      state.is_your_turn &&
+      hold === null &&
+      !countingDown
+    ) {
+      inputRef.current?.focus({ preventScroll: true });
     }
-  }, [state?.is_your_turn, state?.round, state?.status]);
+  }, [countingDown, hold, state?.is_your_turn, state?.round, state?.status, state?.word]);
 
   useEffect(
     () => () => {
@@ -531,6 +575,14 @@ export default function MultiGame() {
     socket.send(JSON.stringify({ type: "restart" }));
   }
 
+  function updateInput(value: string) {
+    setInput(value);
+    if (!state?.is_your_turn || hold !== null || countingDown) return;
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "typing", text: value, round: state.round }));
+  }
+
   function submitWord() {
     const word = input.trim();
     const socket = socketRef.current;
@@ -547,6 +599,7 @@ export default function MultiGame() {
       !word ||
       status !== "active" ||
       holdRef.current ||
+      countingDown ||
       !socket ||
       socket.readyState !== WebSocket.OPEN
     ) {
@@ -568,7 +621,9 @@ export default function MultiGame() {
     socket.send(
       JSON.stringify({ type: "submit", word, round: state.round, remaining_seconds: remaining }),
     );
+    socket.send(JSON.stringify({ type: "typing", text: "", round: state.round }));
     setInput("");
+    inputRef.current?.focus({ preventScroll: true });
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -699,6 +754,7 @@ export default function MultiGame() {
     </header>
   );
   const turnLabel = turnLabelFor(state);
+  const topPoints = state.players.reduce((top, player) => Math.max(top, player.points), 0);
 
   return (
     <main className={`${styles.game} ${styles.multiGame}`}>
@@ -710,11 +766,11 @@ export default function MultiGame() {
       </button>
 
       {status === "active" ? (
-        <div className={styles.multiRoomLayout}>
-          <aside className={styles.multiLeftColumn}>
-            {roomHeader}
-            <GameRules compact />
-          </aside>
+        <>
+          <div className={styles.multiRoomLayout}>
+            <aside className={styles.multiLeftColumn}>
+              {roomHeader}
+            </aside>
 
           <div className={styles.multiMainColumn}>
             {mode === "coop" && (
@@ -794,6 +850,20 @@ export default function MultiGame() {
                 )}
               </div>
 
+              <p className={styles.wordPrompt}>
+                Type a word starting with: <strong>{state.last_syllable}</strong>
+              </p>
+
+              <p className={styles.typingLine} role="status" aria-live="polite">
+                {!state.is_your_turn &&
+                state.current_turn &&
+                typingPreview?.name === state.current_turn &&
+                typingPreview.round === state.round &&
+                typingPreview.text
+                  ? `${state.current_turn} typed: “${typingPreview.text}”`
+                  : ""}
+              </p>
+
               <div
                 className={styles.gameBarTrack}
                 role="progressbar"
@@ -815,14 +885,17 @@ export default function MultiGame() {
                   className={styles.gameNewWordContainer}
                   type="text"
                   autoComplete="off"
+                  enterKeyHint="send"
                   placeholder={
-                    state.is_your_turn
-                      ? "Type a word and press Enter..."
-                      : `Waiting for ${state.current_turn ?? "the next player"}...`
+                    countingDown
+                      ? "Get ready..."
+                      : state.is_your_turn
+                        ? "Type a word and press Enter..."
+                        : `Waiting for ${state.current_turn ?? "the next player"}...`
                   }
                   value={input}
-                  disabled={!state.is_your_turn || hold !== null}
-                  onChange={(event) => setInput(event.target.value)}
+                  readOnly={!state.is_your_turn || hold !== null || countingDown}
+                  onChange={(event) => updateInput(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key !== "Enter") return;
                     event.preventDefault();
@@ -835,6 +908,11 @@ export default function MultiGame() {
                 Round {state.round}
               </p>
             </section>
+            {state.settings.reuse_words === false && (
+              <div className={styles.usedWordsBar}>
+                <UsedWords words={state.used_words ?? []} variant="bar" />
+              </div>
+            )}
           </div>
 
           <aside className={styles.multiPanel}>
@@ -845,7 +923,7 @@ export default function MultiGame() {
               <p className={styles.teamTotal}>Team total: {state.team_points} pts</p>
             )}
             <ol className={styles.leaderboard}>
-              {leaderboard.map((player) => (
+              {state.players.map((player) => (
                 <li
                   key={player.name}
                   className={`${styles.leaderRow} ${player.is_you ? styles.leaderYou : ""} ${
@@ -854,7 +932,9 @@ export default function MultiGame() {
                 >
                   <span className={styles.leaderRank}>
                     {player.name}
-                    {player.is_your_turn && <span className={styles.turnBadge}>Turn</span>}
+                    {player.points === topPoints && topPoints > 0 && (
+                      <span className={styles.firstBadge}>1st</span>
+                    )}
                   </span>
                   <span className={styles.leaderScore}>
                     {player.points} pts · {formatScore(player.score_per_minute)}/min
@@ -871,14 +951,14 @@ export default function MultiGame() {
                 </li>
               ))}
             </ol>
-            {state.settings.reuse_words === false && <UsedWords words={state.used_words ?? []} />}
-            <p className={styles.rulesNote}>
-              {mode === "coop"
-                ? "A timeout passes the same word to the next player. No lives."
-                : "Only a word timeout costs a life. The next player gets the same word."}
-            </p>
           </aside>
-        </div>
+          </div>
+          {countingDown && (
+            <div className={styles.gameCountdown} aria-live="assertive">
+              {Math.ceil(countdownLeft)}
+            </div>
+          )}
+        </>
       ) : status === "waiting" ? (
         <>
           {roomHeader}
@@ -890,6 +970,7 @@ export default function MultiGame() {
                 ? "Co-op: shared timer, team score, no lives."
                 : `VS: turn-based, ${maxLives} lives each, no overall timer.`}
             </p>
+            <GameRules />
             <h3 className={styles.sectionTitle}>Players</h3>
             <ul className={styles.playerList}>
               {state.players.map((player) => (

@@ -23,6 +23,8 @@ CLIENT_TIMER_SKEW_SECONDS = 2.5
 ARM_GRACE_SECONDS = 3
 # Loading a word is not play time, so the game clock gives that wait back.
 MAX_GAME_PAUSE_SECONDS = 3.0
+# Seconds between the host pressing start and the first word being playable.
+ROOM_START_COUNTDOWN_SECONDS = 3
 # A game that never repeats a word is harder, so every word pays a little more.
 NO_REUSE_MULTIPLIER = 1.3
 
@@ -590,6 +592,16 @@ def _advance_room_word(room, now) -> None:
     room.round += 1
     room.word_dealt_at = now
     room.word_ends_at = None
+    room.failed_players = []
+
+
+def _mark_word_failed(room, players, player) -> bool:
+    """Record a failed word for this player; True when everyone failed it."""
+    failed = [token for token in (room.failed_players or []) if isinstance(token, str)]
+    if player.token not in failed:
+        failed.append(player.token)
+    room.failed_players = failed
+    return bool(players) and all(fellow.token in failed for fellow in players)
 
 
 def _room_word_expired(room, now) -> bool:
@@ -655,6 +667,7 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
         "code": room.code,
         "status": room.status,
         "mode": mode,
+        "started_at": _iso(room.started_at),
         "settings": settings,
         "word": room.word,
         "syllables": room.syllables,
@@ -684,18 +697,20 @@ def start_room(room) -> bool:
 
     now = timezone.now()
     settings = _room_settings(room)
+    starts_at = now + timedelta(seconds=ROOM_START_COUNTDOWN_SECONDS)
     room.status = "active"
-    room.started_at = now
+    room.started_at = starts_at
     room.turn_index = 0
     room.ends_at = (
-        now + timedelta(seconds=settings["game_seconds"])
+        starts_at + timedelta(seconds=settings["game_seconds"])
         if settings["mode"] == "coop"
         else None
     )
     # The opening word is already chosen. Its clock starts when the
-    # current player confirms it is on screen.
-    room.word_dealt_at = now
+    # current player confirms it is on screen after the countdown.
+    room.word_dealt_at = starts_at
     room.word_ends_at = None
+    room.failed_players = []
     room.save(
         update_fields=[
             "status",
@@ -704,6 +719,7 @@ def start_room(room) -> bool:
             "ends_at",
             "word_dealt_at",
             "word_ends_at",
+            "failed_players",
         ]
     )
     return True
@@ -736,6 +752,7 @@ def restart_room(room) -> bool:
         locked.word_ends_at = None
         locked.word_queue = queue
         locked.used_words = []
+        locked.failed_players = []
         locked.finished_at = None
         locked.save(
             update_fields=[
@@ -749,6 +766,7 @@ def restart_room(room) -> bool:
                 "started_at",
                 "ends_at",
                 "used_words",
+                "failed_players",
                 "word_dealt_at",
                 "word_ends_at",
                 "finished_at",
@@ -789,29 +807,58 @@ def refresh_room(room, now=None) -> bool:
         if current_player is None:
             _finish_room(locked, now)
         elif mode == "coop":
-            # Co-op has no lives. A missed word simply passes the same word on.
-            # The next player's clock starts when that word is on their screen.
-            locked.round += 1
+            # Co-op has no lives. A missed word passes on, unless everyone missed it.
+            failed_all = _mark_word_failed(locked, players, current_player)
             locked.turn_index = _advance_turn_index(locked, players, current_index)
-            locked.word_dealt_at = now
-            locked.word_ends_at = None
-            locked.save(update_fields=["round", "turn_index", "word_dealt_at", "word_ends_at"])
+            if failed_all:
+                _advance_room_word(locked, now)
+            else:
+                locked.round += 1
+                locked.word_dealt_at = now
+                locked.word_ends_at = None
+            locked.save(
+                update_fields=[
+                    "round",
+                    "turn_index",
+                    "word",
+                    "syllables",
+                    "word_queue",
+                    "failed_players",
+                    "word_dealt_at",
+                    "word_ends_at",
+                ]
+            )
         else:
-            # VS: only the player whose turn timed out loses a life. The same
-            # word is passed to the next living player.
+            # VS: only the player whose turn timed out loses a life. The word
+            # passes on until every player failed it once, then it is reset.
             current_player.lives = max(0, current_player.lives - 1)
             current_player.save(update_fields=["lives"])
+            failed_all = _mark_word_failed(locked, players, current_player)
             alive = [player for player in players if player.lives > 0]
 
             if not alive or (len(players) > 1 and len(alive) == 1):
                 winner = alive[0].name if len(alive) == 1 else ""
                 _finish_room(locked, now, winner)
             else:
-                locked.round += 1
                 locked.turn_index = _advance_turn_index(locked, players, current_index)
-                locked.word_dealt_at = now
-                locked.word_ends_at = None
-                locked.save(update_fields=["round", "turn_index", "word_dealt_at", "word_ends_at"])
+                if failed_all:
+                    _advance_room_word(locked, now)
+                else:
+                    locked.round += 1
+                    locked.word_dealt_at = now
+                    locked.word_ends_at = None
+                locked.save(
+                    update_fields=[
+                        "round",
+                        "turn_index",
+                        "word",
+                        "syllables",
+                        "word_queue",
+                        "failed_players",
+                        "word_dealt_at",
+                        "word_ends_at",
+                    ]
+                )
 
         # Keep the caller's instance in sync with the locked database values.
         room.status = locked.status
@@ -820,6 +867,7 @@ def refresh_room(room, now=None) -> bool:
         room.word = locked.word
         room.syllables = locked.syllables
         room.word_queue = locked.word_queue
+        room.failed_players = locked.failed_players
         room.round = locked.round
         room.turn_index = locked.turn_index
         room.word_dealt_at = locked.word_dealt_at
@@ -833,6 +881,7 @@ def _sync_room_turn(room, locked_room, player, locked_player) -> None:
     room.syllables = locked_room.syllables
     room.word_queue = locked_room.word_queue
     room.used_words = locked_room.used_words
+    room.failed_players = locked_room.failed_players
     room.round = locked_room.round
     room.turn_index = locked_room.turn_index
     room.word_dealt_at = locked_room.word_dealt_at
@@ -935,6 +984,7 @@ def submit_room_answer(
                 "word_queue",
                 "round",
                 "used_words",
+                "failed_players",
                 "turn_index",
                 "word_dealt_at",
                 "word_ends_at",
@@ -972,6 +1022,8 @@ def arm_room_timer(room, player, expected_round) -> bool:
 
         duration = float(_room_settings(locked_room)["word_seconds"])
         now = timezone.now()
+        if locked_room.started_at is not None and now < locked_room.started_at:
+            now = locked_room.started_at
         locked_room.word_ends_at = now + timedelta(seconds=duration)
         fields = ["word_ends_at"]
         if locked_room.ends_at is not None:
@@ -1003,6 +1055,9 @@ def timeout_room(room, player, expected_round) -> bool:
             return False
 
         now = timezone.now()
+        if locked_room.started_at is not None and now < locked_room.started_at:
+            room.refresh_from_db()
+            return False
         if locked_room.word_ends_at is not None:
             remaining = (locked_room.word_ends_at - now).total_seconds()
             if remaining > CLIENT_TIMER_SKEW_SECONDS:
