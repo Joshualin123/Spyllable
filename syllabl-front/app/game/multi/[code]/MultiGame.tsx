@@ -850,10 +850,6 @@ export default function MultiGame() {
                 )}
               </div>
 
-              <p className={styles.wordPrompt}>
-                Type a word starting with: <strong>{state.last_syllable}</strong>
-              </p>
-
               <p className={styles.typingLine} role="status" aria-live="polite">
                 {!state.is_your_turn &&
                 state.current_turn &&
@@ -962,38 +958,42 @@ export default function MultiGame() {
       ) : status === "waiting" ? (
         <>
           {roomHeader}
-          <section className={styles.multiPanel}>
-            <h2>Waiting in the lobby</h2>
-            <p>Share the room code with friends. The host starts when everyone is ready.</p>
-            <p className={styles.modeNote}>
-              {mode === "coop"
-                ? "Co-op: shared timer, team score, no lives."
-                : `VS: turn-based, ${maxLives} lives each, no overall timer.`}
-            </p>
-            <GameRules />
-            <h3 className={styles.sectionTitle}>Players</h3>
-            <ul className={styles.playerList}>
-              {state.players.map((player) => (
-                <PlayerRow
-                  key={player.name}
-                  player={player}
-                  maxLives={maxLives}
-                  showLives={mode === "vs"}
-                />
-              ))}
-            </ul>
-            {me?.is_host ? (
-              <button
-                className={styles.gameResetButton}
-                onClick={() => void start()}
-                disabled={busy}
-              >
-                {busy ? "Starting…" : "Start game"}
-              </button>
-            ) : (
-              <p>Waiting for the host to start…</p>
-            )}
-          </section>
+          <div className={styles.multiWaitingLayout}>
+            <aside className={styles.multiRulesPanel}>
+              <GameRules />
+            </aside>
+            <section className={styles.multiPanel}>
+              <h2>Waiting in the lobby</h2>
+              <p>Share the room code with friends. The host starts when everyone is ready.</p>
+              <p className={styles.modeNote}>
+                {mode === "coop"
+                  ? "Co-op: shared timer, team score, no lives."
+                  : `VS: turn-based, ${maxLives} lives each, no overall timer.`}
+              </p>
+              <h3 className={styles.sectionTitle}>Players</h3>
+              <ul className={styles.playerList}>
+                {state.players.map((player) => (
+                  <PlayerRow
+                    key={player.name}
+                    player={player}
+                    maxLives={maxLives}
+                    showLives={mode === "vs"}
+                  />
+                ))}
+              </ul>
+              {me?.is_host ? (
+                <button
+                  className={styles.gameResetButton}
+                  onClick={() => void start()}
+                  disabled={busy}
+                >
+                  {busy ? "Starting…" : "Start game"}
+                </button>
+              ) : (
+                <p>Waiting for the host to start…</p>
+              )}
+            </section>
+          </div>
         </>
       ) : (
         <>

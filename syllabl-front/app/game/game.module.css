@@ -1425,6 +1425,24 @@ button:disabled {
   color: var(--accent-color);
 }
 
+.multiWaitingLayout {
+  box-sizing: border-box;
+  width: min(96vw, 68rem);
+  display: grid;
+  grid-template-columns: minmax(16rem, 28rem) minmax(18rem, 32rem);
+  justify-content: center;
+  align-items: start;
+  gap: 1.5rem;
+}
+
+.multiRulesPanel {
+  min-width: 0;
+}
+
+.multiWaitingLayout .multiPanel {
+  width: 100%;
+}
+
 .multiRoomLayout {
   box-sizing: border-box;
   width: min(96vw, 82rem);
@@ -1625,6 +1643,7 @@ button:disabled {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .multiWaitingLayout,
   .multiRoomLayout {
     grid-template-columns: minmax(0, 1fr);
   }
