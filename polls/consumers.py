@@ -73,6 +73,7 @@ def _submit_answer(code: str, token: str, word: str, round_value, held=None):
         "error": None,
         "message": message,
         "points": points,
+        "accepted": message == "Valid",
         "changed": changed or room.round != before_round or room.status != "active",
         "state": game_logic.serialize_room(room, token),
     }
@@ -311,6 +312,7 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
                     "type": "answer_result",
                     "message": result["message"],
                     "points": result["points"],
+                    "accepted": result["accepted"],
                 }
             )
         )
@@ -337,15 +339,15 @@ class MultiRoomConsumer(AsyncWebsocketConsumer):
         )
 
     def _personalize(self, state: dict) -> dict:
-        current_turn = state.get("current_turn")
+        current_turn_id = state.get("current_turn_id")
         return {
             **state,
-            "is_your_turn": current_turn == self.player_name,
+            "is_your_turn": current_turn_id == self.player_id,
             "players": [
                 {
                     **player,
-                    "is_you": player["name"] == self.player_name,
-                    "is_your_turn": player["name"] == current_turn,
+                    "is_you": player.get("id") == self.player_id,
+                    "is_your_turn": player.get("id") == current_turn_id,
                 }
                 for player in state["players"]
             ],

@@ -72,6 +72,7 @@ class RoomPlayer(models.Model):
     token = models.CharField(max_length=64, unique=True)
     name = models.CharField(max_length=40)
     lives = models.PositiveSmallIntegerField(default=3)
+    lives_restored = models.PositiveSmallIntegerField(default=0)
     points = models.PositiveIntegerField(default=0)
     last_answered_round = models.IntegerField(default=-1)
     is_host = models.BooleanField(default=False)

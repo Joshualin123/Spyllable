@@ -13,7 +13,10 @@ export function GameRules({ compact = false }: GameRulesProps) {
       <p className={styles.lead}>Read this before you start.</p>
 
       <ol className={styles.list}>
-        <li>Type a word that begins with the last syllable of the word shown.</li>
+        <li>
+          Type a word that begins with the last syllable of the word shown. Each answer scores 1
+          point per letter added after that syllable.
+        </li>
         <li>Names of people, countries, places, and brands are not valid.</li>
         <li>Solo: score as many words as you can before the game timer ends.</li>
         <li>
@@ -23,6 +26,8 @@ export function GameRules({ compact = false }: GameRulesProps) {
         <li>
           VS: no overall game timer. Turns rotate and each player starts with the room&apos;s lives.
           Only a word-timer timeout costs a life, and the next player must answer the same word.
+          Every 100 points restores a life. At full lives, the points stay banked until you lose a
+          life.
         </li>
       </ol>
       <p className={styles.note}>

@@ -27,6 +27,8 @@ MAX_GAME_PAUSE_SECONDS = 3.0
 ROOM_START_COUNTDOWN_SECONDS = 3
 # A game that never repeats a word is harder, so every word pays a little more.
 NO_REUSE_MULTIPLIER = 1.3
+# Every 100 points restores one missing VS life. Extra points stay banked.
+POINTS_PER_LIFE = 100
 
 
 def _stored_queue(raw) -> list[list]:
@@ -127,22 +129,20 @@ def score_answer(syllables: list[str], submitted_word: str) -> tuple[str, int]:
     if not word:
         return "Word cannot be empty", 0
 
+    required_syllable = syllables[-1].lower()
+
+    if word == required_syllable:
+        return "Valid", 0
+
     word_syllables = get_check_syllables(word)
 
     if word_syllables is None:
         return "Invalid Word", 0
 
-    required_syllable = syllables[-1].lower()
-
     if not word.startswith(required_syllable):
         return "-".join(syllables), 0
 
-    points = len(required_syllable) + len(word_syllables)
-
-    if required_syllable in word_syllables:
-        points = 1
-
-    return "Valid", points
+    return "Valid", len(word) - len(required_syllable)
 
 
 def _clamped_int(value: object, default: int, low: int, high: int) -> int:
@@ -428,7 +428,7 @@ def answer_single(session, submitted_word: str, held_remaining=None) -> tuple[st
             server_remaining = max(0.0, (locked.word_ends_at - now).total_seconds())
 
         message, points = score_answer(locked.syllables, submitted_word)
-        if points == 0:
+        if message != "Valid":
             resume = _reconcile_remaining(server_remaining, held_remaining, cap)
             # Put back the time the player still had. The request itself
             # must not shorten the next attempt at this same word.
@@ -646,6 +646,7 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
     for player in all_players:
         players.append(
             {
+                "id": player.pk,
                 "name": player.name,
                 "lives": player.lives,
                 "points": player.points,
@@ -676,6 +677,7 @@ def serialize_room(room, token: str | None = None, now=None) -> dict:
         "used_words": submitted_words(room.used_words),
         "turn_index": current_index,
         "current_turn": current_player.name if current_player else None,
+        "current_turn_id": current_player.pk if current_player else None,
         "is_your_turn": (
             token is not None and current_player is not None and current_player.token == token
         ),
@@ -773,7 +775,10 @@ def restart_room(room) -> bool:
             ]
         )
         locked.players.update(
-            lives=room_lives(locked), points=0, last_answered_round=-1
+            lives=room_lives(locked),
+            points=0,
+            lives_restored=0,
+            last_answered_round=-1,
         )
 
     room.refresh_from_db()
@@ -832,7 +837,8 @@ def refresh_room(room, now=None) -> bool:
             # VS: only the player whose turn timed out loses a life. The word
             # passes on until every player failed it once, then it is reset.
             current_player.lives = max(0, current_player.lives - 1)
-            current_player.save(update_fields=["lives"])
+            _restore_lives_from_points(current_player, room_lives(locked))
+            current_player.save(update_fields=["lives", "lives_restored"])
             failed_all = _mark_word_failed(locked, players, current_player)
             alive = [player for player in players if player.lives > 0]
 
@@ -876,6 +882,17 @@ def refresh_room(room, now=None) -> bool:
     return True
 
 
+def _restore_lives_from_points(player, max_lives: int) -> None:
+    """Use 100-point milestones to refill missing lives. Extra points stay banked."""
+    earned = player.points // POINTS_PER_LIFE
+    available = earned - player.lives_restored
+    missing = max(0, max_lives - player.lives)
+    restored = min(available, missing)
+    if restored > 0:
+        player.lives += restored
+        player.lives_restored += restored
+
+
 def _sync_room_turn(room, locked_room, player, locked_player) -> None:
     room.word = locked_room.word
     room.syllables = locked_room.syllables
@@ -890,6 +907,8 @@ def _sync_room_turn(room, locked_room, player, locked_player) -> None:
     room.finished_at = locked_room.finished_at
     room.winner = locked_room.winner
     player.points = locked_player.points
+    player.lives = locked_player.lives
+    player.lives_restored = locked_player.lives_restored
     player.last_answered_round = locked_player.last_answered_round
 
 
@@ -946,7 +965,7 @@ def submit_room_answer(
             server_remaining = cap
 
         message, points = score_answer(locked_room.syllables, submitted_word)
-        if points == 0:
+        if message != "Valid":
             resume = _reconcile_remaining(server_remaining, held_remaining, cap)
             # Put the remaining time back after validation. A later "arm"
             # must not restart the clock from the full duration.
@@ -970,8 +989,12 @@ def submit_room_answer(
             )
         awarded = _award(points, room_settings)
         locked_player.points += awarded
+        if _room_mode(locked_room) == "vs":
+            _restore_lives_from_points(locked_player, room_lives(locked_room))
         locked_player.last_answered_round = locked_room.round
-        locked_player.save(update_fields=["points", "last_answered_round"])
+        locked_player.save(
+            update_fields=["points", "lives", "lives_restored", "last_answered_round"]
+        )
 
         _advance_room_word(locked_room, timezone.now())
         locked_room.turn_index = _advance_turn_index(

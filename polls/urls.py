@@ -12,6 +12,7 @@ urlpatterns = [
     path("single/<uuid:session_id>/timeout/", session_views.timeout_single),
     path("multi/", session_views.create_multi),
     path("multi/join/", session_views.join_multi),
+    path("multi/<str:code>/leave/", session_views.leave_multi),
     path("multi/<str:code>/", session_views.multi_state),
     path("multi/<str:code>/start/", session_views.start_multi),
 ]

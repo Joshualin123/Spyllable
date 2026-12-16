@@ -1427,16 +1427,20 @@ button:disabled {
 
 .multiWaitingLayout {
   box-sizing: border-box;
-  width: min(96vw, 68rem);
+  width: 100%;
   display: grid;
-  grid-template-columns: minmax(16rem, 28rem) minmax(18rem, 32rem);
-  justify-content: center;
+  grid-template-columns: minmax(15rem, 22rem) minmax(12rem, 1fr) minmax(18rem, 32rem);
   align-items: start;
-  gap: 1.5rem;
+  gap: 1rem;
 }
 
 .multiRulesPanel {
   min-width: 0;
+}
+
+.multiWaitingLayout .multiHeader {
+  width: 100%;
+  margin-bottom: 0;
 }
 
 .multiWaitingLayout .multiPanel {

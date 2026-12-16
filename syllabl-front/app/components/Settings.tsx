@@ -9,6 +9,7 @@ import {
   createMultiRoom,
   createSingleGame,
   joinMultiRoom,
+  loadRoomCredentials,
   saveRoomCredentials,
   type MultiMode,
 } from "../lib/api";
@@ -135,7 +136,8 @@ export default function Settings() {
     setError("");
     setBusy("join");
     try {
-      const result = await joinMultiRoom(code, name);
+      const previous = loadRoomCredentials(code.trim().toUpperCase());
+      const result = await joinMultiRoom(code, name, previous?.token);
       saveRoomCredentials(result.code, { token: result.token, name });
       navigatedAway.current = true;
       router.push(`/game/multi/${result.code}`);

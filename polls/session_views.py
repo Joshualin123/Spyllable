@@ -198,30 +198,90 @@ def join_multi(request):
 
     code = str(data.get("code") or "").strip().upper()
     name = str(data.get("name") or "").strip()
+    token = str(data.get("token") or "").strip()
     if not name:
         return JsonResponse({"error": "A player name is required"}, status=400)
 
+    name = name[:40]
+    with transaction.atomic():
+        room = Room.objects.select_for_update().filter(code=code).first()
+        if room is None:
+            return JsonResponse({"error": "Room not found"}, status=404)
+        if room.status != "waiting":
+            return JsonResponse({"error": "This game has already started"}, status=409)
+
+        existing = room.players.filter(token=token).first() if token else None
+        if existing is not None:
+            if (
+                room.players.filter(name__iexact=name)
+                .exclude(pk=existing.pk)
+                .exists()
+            ):
+                return JsonResponse({"error": "That name is already taken"}, status=409)
+            if existing.name != name:
+                existing.name = name
+                existing.save(update_fields=["name"])
+            player = existing
+            created = False
+        else:
+            if room.players.filter(name__iexact=name).exists():
+                return JsonResponse({"error": "That name is already taken"}, status=409)
+            if room.players.count() >= game_logic.MAX_PLAYERS_PER_ROOM:
+                return JsonResponse({"error": "This room is full"}, status=409)
+            token = game_logic.generate_player_token()
+            player = RoomPlayer.objects.create(
+                room=room,
+                token=token,
+                name=name,
+                lives=game_logic.room_lives(room),
+            )
+            created = True
+
+    broadcast_room_state(room.code)
+    return JsonResponse(
+        {
+            "code": room.code,
+            "token": player.token,
+            "state": game_logic.serialize_room(room, player.token),
+        },
+        status=201 if created else 200,
+    )
+
+
+@csrf_exempt
+@require_POST
+def leave_multi(request, code):
     room = _get_room(code)
     if room is None:
         return JsonResponse({"error": "Room not found"}, status=404)
-    if room.status != "waiting":
-        return JsonResponse({"error": "This game has already started"}, status=409)
-    if room.players.filter(name__iexact=name).exists():
-        return JsonResponse({"error": "That name is already taken"}, status=409)
-    if room.players.count() >= game_logic.MAX_PLAYERS_PER_ROOM:
-        return JsonResponse({"error": "This room is full"}, status=409)
 
-    token = game_logic.generate_player_token()
-    RoomPlayer.objects.create(
-        room=room,
-        token=token,
-        name=name[:40],
-        lives=game_logic.room_lives(room),
-    )
-    broadcast_room_state(room.code, token)
-    return JsonResponse(
-        {"code": room.code, "token": token, "state": game_logic.serialize_room(room, token)}
-    )
+    data = _json_body(request) or {}
+    token = str(data.get("token") or "").strip()
+    if room.status != "waiting":
+        return JsonResponse({"ok": True})
+
+    room_code = None
+    with transaction.atomic():
+        room = Room.objects.select_for_update().filter(pk=room.pk).first()
+        if room is None:
+            return JsonResponse({"ok": True})
+        player = room.players.filter(token=token).first()
+        if player is None:
+            return JsonResponse({"ok": True})
+        was_host = player.is_host
+        player.delete()
+        remaining = list(room.players.order_by("joined_at", "id"))
+        if not remaining:
+            room.delete()
+            return JsonResponse({"ok": True})
+        if was_host:
+            remaining[0].is_host = True
+            remaining[0].save(update_fields=["is_host"])
+        room_code = room.code
+
+    if room_code:
+        broadcast_room_state(room_code)
+    return JsonResponse({"ok": True})
 
 
 @require_GET

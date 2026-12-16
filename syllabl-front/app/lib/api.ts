@@ -66,6 +66,7 @@ export interface SingleState {
 }
 
 export interface MultiPlayer {
+  id?: number;
   name: string;
   lives: number;
   points: number;
@@ -91,6 +92,7 @@ export interface MultiState {
   used_words?: string[];
   turn_index: number;
   current_turn: string | null;
+  current_turn_id?: number | null;
   is_your_turn: boolean;
   team_points: number;
   remaining_seconds: number;
@@ -105,7 +107,7 @@ export interface MultiState {
 
 export type MultiServerMessage =
   | { type: "state"; state: MultiState }
-  | { type: "answer_result"; message: string; points: number }
+  | { type: "answer_result"; message: string; points: number; accepted?: boolean }
   | { type: "typing"; name: string; text: string; round: number | null }
   | { type: "error"; message: string };
 
@@ -311,9 +313,20 @@ export function createMultiRoom(
   );
 }
 
-export function joinMultiRoom(code: string, name: string): Promise<MultiRoomResponse> {
+export function joinMultiRoom(
+  code: string,
+  name: string,
+  token?: string,
+): Promise<MultiRoomResponse> {
   return requireCurrentBackend(() =>
-    apiFetch<MultiRoomResponse>("polls/multi/join/", jsonRequest("POST", { code, name })),
+    apiFetch<MultiRoomResponse>("polls/multi/join/", jsonRequest("POST", { code, name, token })),
+  );
+}
+
+export function leaveMultiRoom(code: string, token: string): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>(
+    `polls/multi/${encodeURIComponent(code)}/leave/`,
+    jsonRequest("POST", { token }),
   );
 }
 
@@ -342,12 +355,15 @@ export function parseMultiMessage(raw: unknown): MultiServerMessage | null {
       return isRecord(raw.state)
         ? { type: "state", state: raw.state as unknown as MultiState }
         : null;
-    case "answer_result":
+    case "answer_result": {
+      const points = typeof raw.points === "number" ? raw.points : 0;
       return {
         type: "answer_result",
         message: typeof raw.message === "string" ? raw.message : "",
-        points: typeof raw.points === "number" ? raw.points : 0,
+        points,
+        accepted: typeof raw.accepted === "boolean" ? raw.accepted : points > 0,
       };
+    }
     case "typing":
       return {
         type: "typing",

@@ -13,6 +13,7 @@ import {
   formatScore,
   getMultiState,
   joinMultiRoom,
+  leaveMultiRoom,
   loadRoomCredentials,
   multiWebSocketUrl,
   parseMultiMessage,
@@ -340,12 +341,13 @@ export default function MultiGame() {
             });
             return;
           case "answer_result": {
+            const accepted = message.accepted ?? message.points > 0;
             const earned = message.points > 0;
             setFeedback({
               text: earned ? `${message.message} +${message.points} pts` : message.message,
-              kind: earned ? "success" : "error",
+              kind: earned ? "success" : accepted ? "info" : "error",
             });
-            if (!earned) {
+            if (!accepted) {
               const held = holdRef.current;
               if (held?.kind === "submit") {
                 setWordEndsAt(Date.now() + held.remaining * 1000);
@@ -527,7 +529,8 @@ export default function MultiGame() {
     setLoadError("");
     setJoining(true);
     try {
-      const result = await joinMultiRoom(code, name);
+      const previous = loadRoomCredentials(code.trim().toUpperCase());
+      const result = await joinMultiRoom(code, name, previous?.token);
       saveRoomCredentials(result.code, { token: result.token, name });
       applyState(result.state);
       setCredentials({ token: result.token, name });
@@ -560,6 +563,18 @@ export default function MultiGame() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function leaveRoom() {
+    if (token && roomCode && state?.status === "waiting") {
+      try {
+        await leaveMultiRoom(roomCode, token);
+        clearRoomCredentials(roomCode);
+      } catch {
+        // Keep credentials so a later join can replace the old player row.
+      }
+    }
+    router.push("/game");
   }
 
   function restart() {
@@ -760,7 +775,7 @@ export default function MultiGame() {
     <main className={`${styles.game} ${styles.multiGame}`}>
       <button
         className={`${styles.menuBackButton} ${styles.cornerBackButton}`}
-        onClick={() => router.push("/game")}
+        onClick={() => void leaveRoom()}
       >
         ← Menu
       </button>
@@ -957,11 +972,11 @@ export default function MultiGame() {
         </>
       ) : status === "waiting" ? (
         <>
-          {roomHeader}
           <div className={styles.multiWaitingLayout}>
             <aside className={styles.multiRulesPanel}>
               <GameRules />
             </aside>
+            {roomHeader}
             <section className={styles.multiPanel}>
               <h2>Waiting in the lobby</h2>
               <p>Share the room code with friends. The host starts when everyone is ready.</p>

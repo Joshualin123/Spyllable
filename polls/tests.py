@@ -19,8 +19,12 @@ def post_json(client, path, payload):
 
 class ScoringTests(TestCase):
     def test_score_answer(self):
-        self.assertEqual(game_logic.score_answer(["in", "gre", "di", "ent"], "enter"), ("Valid", 5))
-        self.assertEqual(game_logic.score_answer(["sur", "pass"], "passing"), ("Valid", 1))
+        self.assertEqual(game_logic.score_answer(["in", "gre", "di", "ent"], "enter"), ("Valid", 2))
+        self.assertEqual(game_logic.score_answer(["sur", "pass"], "passing"), ("Valid", 3))
+        self.assertEqual(game_logic.score_answer(["tail"], "tailing"), ("Valid", 3))
+        self.assertEqual(game_logic.score_answer(["tail"], "tails"), ("Valid", 1))
+        self.assertEqual(game_logic.score_answer(["tail"], "tail"), ("Valid", 0))
+        self.assertEqual(game_logic.score_answer(["in", "gre", "di", "ent"], "ent"), ("Valid", 0))
         self.assertEqual(game_logic.score_answer(["in", "gre", "di", "ent"], "banana"), ("in-gre-di-ent", 0))
         self.assertEqual(game_logic.score_answer(["in", "gre", "di", "ent"], ""), ("Word cannot be empty", 0))
 
@@ -50,15 +54,15 @@ class SingleSessionTests(TestCase):
 
         answer = post_json(self.client, f"/polls/single/{first_id}/answer/", {"word": "enter"})
         self.assertEqual(answer.status_code, 200)
-        self.assertEqual(answer.json()["points"], 5)
+        self.assertEqual(answer.json()["points"], 2)
         self.assertGreater(answer.json()["state"]["score_per_minute"], 0)
-        self.assertEqual(SingleSession.objects.get(pk=first_id).points, 5)
+        self.assertEqual(SingleSession.objects.get(pk=first_id).points, 2)
         self.assertEqual(SingleSession.objects.get(pk=second_id).points, 0)
 
         invalid = post_json(self.client, f"/polls/single/{first_id}/answer/", {"word": "banana"})
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(invalid.json()["points"], 0)
-        self.assertEqual(SingleSession.objects.get(pk=first_id).points, 5)
+        self.assertEqual(SingleSession.objects.get(pk=first_id).points, 2)
 
         session = SingleSession.objects.get(pk=first_id)
         now = timezone.now()
@@ -67,7 +71,25 @@ class SingleSessionTests(TestCase):
         session.save(update_fields=["started_at", "ends_at"])
         finished = self.client.get(f"/polls/single/{first_id}/").json()
         self.assertEqual(finished["status"], "finished")
-        self.assertEqual(finished["final_score_per_minute"], 5.0)
+        self.assertEqual(finished["final_score_per_minute"], 2.0)
+
+    def test_syllable_only_answer_advances_with_zero_points(self):
+        created = post_json(self.client, "/polls/single/", {"word_seconds": 5, "game_seconds": 60})
+        session_id = created.json()["id"]
+        self.client.post(f"/polls/single/{session_id}/start/")
+        session = SingleSession.objects.get(pk=session_id)
+        session.word = "ingredient"
+        session.syllables = ["in", "gre", "di", "ent"]
+        session.save(update_fields=["word", "syllables"])
+
+        answer = post_json(
+            self.client, f"/polls/single/{session_id}/answer/", {"word": "ent"}
+        )
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual(answer.json()["message"], "Valid")
+        self.assertEqual(answer.json()["points"], 0)
+        self.assertNotEqual(answer.json()["state"]["word"], "ingredient")
+        self.assertEqual(SingleSession.objects.get(pk=session_id).points, 0)
 
     def test_next_word_clock_starts_only_when_armed_and_words_are_preloaded(self):
         created = post_json(self.client, "/polls/single/", {"word_seconds": 5, "game_seconds": 60})
@@ -123,7 +145,7 @@ class SingleSessionTests(TestCase):
             self.client, f"/polls/single/{session_id}/answer/", {"word": "enter"}
         )
         self.assertEqual(first.status_code, 200)
-        self.assertEqual(first.json()["points"], 7)  # 5 base points at 1.3x
+        self.assertEqual(first.json()["points"], 3)  # 2 base points at 1.3x
         self.assertEqual(first.json()["state"]["used_words"], ["enter"])
 
         session.refresh_from_db()
@@ -164,7 +186,7 @@ class SingleSessionTests(TestCase):
                 self.client, f"/polls/single/{session_id}/answer/", {"word": "enter"}
             )
             self.assertEqual(answer.status_code, 200)
-            self.assertEqual(answer.json()["points"], 5)
+            self.assertEqual(answer.json()["points"], 2)
 
         # Games that allow repeats do not store or show a used-word list.
         self.assertEqual(answer.json()["state"]["used_words"], [])
@@ -251,6 +273,7 @@ class MultiRoomTests(TestCase):
         for player in room.players.all():
             self.assertEqual(player.points, 0)
             self.assertEqual(player.lives, 3)
+            self.assertEqual(player.lives_restored, 0)
             self.assertEqual(player.last_answered_round, -1)
         self.assertFalse(game_logic.restart_room(room))
 
@@ -284,7 +307,7 @@ class MultiRoomTests(TestCase):
         message, points, changed, _resume = game_logic.submit_room_answer(
             room, host, "enter", room.round
         )
-        self.assertEqual((message, points, changed), ("Valid", 5, True))
+        self.assertEqual((message, points, changed), ("Valid", 2, True))
         room.refresh_from_db()
         self.assertEqual(room.turn_index, 1)
 
@@ -302,6 +325,73 @@ class MultiRoomTests(TestCase):
         self.assertEqual(room.word, "ingredient")
         self.assertEqual(room.turn_index, 0)
         self.assertEqual(room.status, "active")
+
+    def test_syllable_only_answer_passes_turn_with_zero_points(self):
+        post_json(self.client, f"/polls/multi/{self.code}/start/", {"token": self.host_token})
+        room = Room.objects.get(code=self.code)
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.save(update_fields=["word", "syllables"])
+        host = RoomPlayer.objects.get(token=self.host_token)
+
+        message, points, changed, _resume = game_logic.submit_room_answer(
+            room, host, "ent", room.round
+        )
+        self.assertEqual((message, points, changed), ("Valid", 0, True))
+        room.refresh_from_db()
+        host.refresh_from_db()
+        self.assertEqual(room.turn_index, 1)
+        self.assertNotEqual(room.word, "ingredient")
+        self.assertEqual(host.points, 0)
+
+    def test_100_points_restores_a_life_and_points_bank_at_full_lives(self):
+        post_json(self.client, f"/polls/multi/{self.code}/start/", {"token": self.host_token})
+        room = Room.objects.get(code=self.code)
+        host = RoomPlayer.objects.get(token=self.host_token)
+        RoomPlayer.objects.filter(pk=host.pk).update(points=98)
+        host.refresh_from_db()
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.save(update_fields=["word", "syllables"])
+
+        message, points, changed, _resume = game_logic.submit_room_answer(
+            room, host, "enter", room.round
+        )
+        self.assertEqual((message, points, changed), ("Valid", 2, True))
+        host.refresh_from_db()
+        self.assertEqual(host.points, 100)
+        self.assertEqual(host.lives, 3)
+        self.assertEqual(host.lives_restored, 0)
+
+        # At full lives the 100 points stay banked until a life is lost.
+        room.refresh_from_db()
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.turn_index = 0
+        room.word_ends_at = timezone.now() - timedelta(seconds=1)
+        room.save(update_fields=["word", "syllables", "turn_index", "word_ends_at"])
+        self.assertTrue(game_logic.refresh_room(room))
+        host.refresh_from_db()
+        self.assertEqual(host.lives, 3)
+        self.assertEqual(host.lives_restored, 1)
+
+        # Missing lives are restored as soon as the milestone is reached.
+        RoomPlayer.objects.filter(pk=host.pk).update(lives=1, points=100, lives_restored=0)
+        host.refresh_from_db()
+        room.refresh_from_db()
+        room.word = "ingredient"
+        room.syllables = ["in", "gre", "di", "ent"]
+        room.turn_index = 0
+        room.word_ends_at = None
+        room.save(update_fields=["word", "syllables", "turn_index", "word_ends_at"])
+        message, points, changed, _resume = game_logic.submit_room_answer(
+            room, host, "enter", room.round
+        )
+        self.assertEqual((message, points, changed), ("Valid", 2, True))
+        host.refresh_from_db()
+        self.assertEqual(host.points, 102)
+        self.assertEqual(host.lives, 2)
+        self.assertEqual(host.lives_restored, 1)
 
     def test_coop_uses_a_shared_timer_and_never_costs_lives(self):
         created = post_json(
@@ -392,7 +482,7 @@ class MultiRoomTests(TestCase):
         message, points, changed, _resume = game_logic.submit_room_answer(
             room, host, "enter", room.round
         )
-        self.assertEqual((message, points, changed), ("Valid", 7, True))
+        self.assertEqual((message, points, changed), ("Valid", 3, True))
         room.refresh_from_db()
         self.assertEqual(room.used_words, ["enter"])
 
@@ -454,10 +544,10 @@ class MultiWebSocketTests(TransactionTestCase):
                 }
             )
             result = await self._receive_type(communicator, "answer_result")
-            self.assertEqual(result["points"], 5)
+            self.assertEqual(result["points"], 2)
 
             state = await self._receive_type(communicator, "state")
-            self.assertEqual(state["state"]["players"][0]["points"], 5)
+            self.assertEqual(state["state"]["players"][0]["points"], 2)
         finally:
             await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
             await communicator.wait()
