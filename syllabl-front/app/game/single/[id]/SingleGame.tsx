@@ -555,9 +555,11 @@ export default function SingleGame() {
             </button>
           )}
         </div>
-        <aside className={styles.usedWordsPanel} aria-label="Words already used">
-          <UsedWords words={state.used_words ?? []} />
-        </aside>
+        {reuseDisabled && (
+          <aside className={styles.usedWordsPanel} aria-label="Words already used">
+            <UsedWords words={state.used_words ?? []} />
+          </aside>
+        )}
       </div>
 
       {status === "waiting" &&
