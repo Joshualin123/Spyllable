@@ -12,9 +12,9 @@ export default function Home() {
     <main className="home">
       <div className="home-mid-container">
         <h1 className={`home-title ${rubikSprayPaint.className}`}>
-          Sy
+          Spell
           <span className="logo-dot">·</span>
-          lla
+          a
           <span className="logo-dot">·</span>
           bl
         </h1>
