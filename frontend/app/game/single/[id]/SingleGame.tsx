@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams, useRouter } from "next/navigation";
 import styles from "../../game.module.css";
+import BackendGate from "../../../components/BackendGate";
 import LoadingScreen from "../../../components/LoadingScreen";
 import { UsedWords } from "../../../components/UsedWords";
 import { WordDisplay } from "../../../components/WordDisplay";
@@ -68,6 +69,14 @@ function wordSecondsLeft(
 }
 
 export default function SingleGame() {
+  return (
+    <BackendGate>
+      <SingleGameRoom />
+    </BackendGate>
+  );
+}
+
+function SingleGameRoom() {
   const params = useParams<{ id: string }>();
   const id = params.id;
   const router = useRouter();

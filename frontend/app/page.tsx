@@ -1,5 +1,6 @@
 import { Rubik_Spray_Paint } from "next/font/google";
 import HomeAbout from "./components/HomeAbout";
+import BackendGate from "./components/BackendGate";
 import PlayButton from "./components/PlayButton";
 
 const rubikSprayPaint = Rubik_Spray_Paint({
@@ -9,7 +10,8 @@ const rubikSprayPaint = Rubik_Spray_Paint({
 
 export default function Home() {
   return (
-    <main className="home">
+    <BackendGate>
+      <main className="home">
       <div className="home-mid-container">
         <h1 className={`home-title ${rubikSprayPaint.className}`}>
           Spell
@@ -27,6 +29,7 @@ export default function Home() {
           <HomeAbout />
         </div>
       </div>
-    </main>
+      </main>
+    </BackendGate>
   );
 }
