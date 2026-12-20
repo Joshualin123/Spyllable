@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL("https://www.playsyllabl.net"),
 
-  title: "Spellabl – Single and Multiplayer Syllable Word Game",
+  title: "Spyllable – Single and Multiplayer Syllable Word Game",
 
   description:
     "Free single/multiplayer syllable word-chain game. Challenge yourself in Solo, compete with friends in VS, or work together in Co-op.",
@@ -25,10 +25,10 @@ export const metadata: Metadata = {
   },
 
   openGraph: {
-    title: "Spellabl – Single and Multiplayer Syllable Word Game",
+    title: "Spyllable – Single and Multiplayer Syllable Word Game",
     description:
       "Free single/multiplayer syllable word-chain game. Challenge yourself in Solo, compete with friends in VS, or work together in Co-op.",
-    siteName: "Spellabl",
+    siteName: "Spyllable",
     url: "https://www.playsyllabl.net",
     type: "website",
   },

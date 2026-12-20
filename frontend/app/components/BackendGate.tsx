@@ -74,8 +74,8 @@ export default function BackendGate({ children }: BackendGateProps) {
     <main className="backend-gate" role="status" aria-live="polite" aria-busy="true">
       <div className="backend-gate-card">
         <h1 className="home-title backend-gate-title">
-          Spell
-          <span className="logo-dot">·</span>a<span className="logo-dot">·</span>bl
+          Spyll
+          <span className="logo-dot">·</span>a<span className="logo-dot">·</span>ble
         </h1>
         <span className="backend-gate-spinner" aria-hidden="true" />
         <p className="backend-gate-status">Waking up the server…</p>
