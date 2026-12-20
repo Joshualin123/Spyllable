@@ -32,13 +32,13 @@ class ScoringTests(TestCase):
 
 class HealthTests(TestCase):
     def test_health_ok(self):
-        response = self.client.get("/health/")
+        response = self.client.get("/ready/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_health_unavailable_when_database_fails(self):
         with patch("polls.session_views.connection.cursor", side_effect=Exception("db down")):
-            response = self.client.get("/health/")
+            response = self.client.get("/ready/")
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"status": "unavailable"})
 

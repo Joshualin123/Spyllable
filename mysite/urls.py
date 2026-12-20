@@ -22,5 +22,6 @@ from polls import session_views
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('health/', session_views.health),
+    path('ready/', session_views.health),
     path('polls/', include("polls.urls")),
 ]
