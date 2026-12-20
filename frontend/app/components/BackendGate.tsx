@@ -84,9 +84,9 @@ export default function BackendGate({ children }: BackendGateProps) {
         </p>
         {slow ? (
           <p className="backend-gate-slow">
-            The server is taking longer than usual. This is often because free hosting puts the
-            server to sleep when no one is playing, resulting in a delay of up to 50 seconds after the site has been inactive. Please keep
-            this page open.
+            The server is taking longer than usual because free hosting puts the
+            server to sleep when no one is playing, resulting in a delay of up to 50 seconds. Please keep
+            this page open. If it takes more than a minute, reload the page.
           </p>
         ) : null}
       </div>
