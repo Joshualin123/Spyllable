@@ -37,7 +37,7 @@ python manage.py migrate
 python manage.py test polls
 ```
 
-The frontend defaults to the deployed backend. For local development, set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `syllabl-front/.env.local` so both REST and WebSocket calls use your local server.
+The frontend defaults to the deployed backend. For local development, set `NEXT_PUBLIC_API_URL=http://localhost:8000` in `frontend/.env.local` so both REST and WebSocket calls use your local server.
 
 The default Channels layer is in-memory and needs a single server worker. Set `REDIS_URL` to use `channels_redis` when running multiple workers.
 

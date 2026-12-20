@@ -9,6 +9,9 @@ export const BACKEND_URL = configuredBackend.endsWith("/")
   ? configuredBackend
   : `${configuredBackend}/`;
 
+/** Lightweight readiness probe used by BackendGate before the app is shown. */
+export const HEALTH_URL = new URL("health/", BACKEND_URL).toString();
+
 function webSocketBase(backendUrl: string): string {
   const url = new URL(backendUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";

@@ -17,7 +17,10 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+from polls import session_views
+
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('health/', session_views.health),
     path('polls/', include("polls.urls")),
 ]

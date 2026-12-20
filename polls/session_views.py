@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
@@ -12,6 +12,18 @@ from django.views.decorators.http import require_GET, require_POST
 from . import game_logic
 from .broadcast import broadcast_room_state
 from .models import Room, RoomPlayer, SingleSession
+
+
+@require_GET
+def health(request):
+    """Readiness probe: 200 when Django can reach the database, 503 otherwise."""
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+    except Exception:
+        return JsonResponse({"status": "unavailable"}, status=503)
+    return JsonResponse({"status": "ok"})
 
 
 def _json_body(request) -> dict | None:
