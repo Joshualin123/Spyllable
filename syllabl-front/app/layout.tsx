@@ -23,8 +23,16 @@ export const metadata: Metadata = {
   alternates: {
     canonical: "/",
   },
-};
 
+  openGraph: {
+    title: "Spellabl – Single and Multiplayer Syllable Word Game",
+    description:
+      "Free single/multiplayer syllable word-chain game. Challenge yourself in Solo, compete with friends in VS, or work together in Co-op.",
+    siteName: "Spellabl",
+    url: "https://www.playsyllabl.net",
+    type: "website",
+  },
+};
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
@@ -33,6 +41,17 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           async
           src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5487855087179282"
           crossOrigin="anonymous"
+        />
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "WebSite",
+              name: "Lexora",
+              url: "https://playsyllabl.net",
+            }),
+          }}
         />
       </head>
       <body className="min-h-full flex flex-col">{children}</body>
