@@ -41,6 +41,8 @@ const MAX_BACKOFF_DOUBLINGS = 4;
 const TEAM_HOLD_LIMIT_MS = 5000;
 /** Countdown shown on every client before the first word becomes playable. */
 const START_COUNTDOWN_SECONDS = 3;
+/** A submission with no reply must not lock the answer field forever. */
+const SUBMIT_REPLY_TIMEOUT_MS = 8000;
 
 const CONNECTION_LABEL: Record<Connection, string> = {
   connected: "Connected",
@@ -373,6 +375,13 @@ function MultiGameRoom() {
           case "error":
             setFeedback({ text: message.message, kind: "error" });
             setBusy(false);
+            if (holdRef.current?.kind === "submit") {
+              holdRef.current = null;
+              setHold(null);
+              releaseTeamClockHold();
+              clockKeyRef.current = "";
+              void refreshState();
+            }
             if (holdRef.current?.kind === "timeout") {
               const current = stateRef.current;
               holdRef.current = null;
@@ -506,16 +515,34 @@ function MultiGameRoom() {
     wordEndsAt,
   ]);
 
+  const turnOpen =
+    status === "active" && !!state?.is_your_turn && !countingDown;
+
+  // Never leave the field focused while it is read-only: mobile browsers then
+  // refuse to open the keyboard when the turn starts.
   useEffect(() => {
-    if (
-      state?.status === "active" &&
-      state.is_your_turn &&
-      hold === null &&
-      !countingDown
-    ) {
-      inputRef.current?.focus({ preventScroll: true });
+    const input = inputRef.current;
+    if (!input) return;
+    if (!turnOpen) {
+      input.blur();
+      return;
     }
-  }, [countingDown, hold, state?.is_your_turn, state?.round, state?.status, state?.word]);
+    input.focus({ preventScroll: true });
+  }, [turnOpen, state?.round, state?.word]);
+
+  // A submission whose reply never arrives must not lock the answer field.
+  useEffect(() => {
+    if (hold?.kind !== "submit") return;
+    const timer = window.setTimeout(() => {
+      holdRef.current = null;
+      setHold(null);
+      releaseTeamClockHold();
+      clockKeyRef.current = "";
+      setFeedback({ text: "No answer from the server. Try again.", kind: "error" });
+      void refreshState();
+    }, SUBMIT_REPLY_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [hold, refreshState, releaseTeamClockHold]);
 
   useEffect(
     () => () => {
@@ -904,7 +931,11 @@ function MultiGameRoom() {
                   id="multi-answer"
                   className={styles.gameNewWordContainer}
                   type="text"
+                  inputMode="text"
                   autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   enterKeyHint="send"
                   placeholder={
                     countingDown
@@ -914,14 +945,18 @@ function MultiGameRoom() {
                         : `Waiting for ${state.current_turn ?? "the next player"}...`
                   }
                   value={input}
-                  readOnly={!state.is_your_turn || hold !== null || countingDown}
+                  readOnly={!turnOpen || hold !== null}
                   onChange={(event) => updateInput(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key !== "Enter") return;
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                     event.preventDefault();
                     submitWord();
                   }}
                 />
+                <button type="submit" className={styles.visuallyHidden}>
+                  Submit word
+                </button>
               </form>
               <p className={styles.roundLabel}>
                 {state.is_your_turn ? "Press Enter to submit" : "Your input unlocks on your turn"} ·

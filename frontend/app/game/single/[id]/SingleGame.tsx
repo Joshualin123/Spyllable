@@ -318,7 +318,7 @@ function SingleGameRoom() {
   async function submitAnswer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const word = input.trim();
-    if (!word || !id || !state || status !== "active" || busy || hold) return;
+    if (!word || !id || !state || status !== "active" || busyRef.current || hold) return;
 
     const remaining =
       wordEndsAtRef.current == null
@@ -535,7 +535,12 @@ function SingleGameRoom() {
               id="single-answer"
               className={styles.gameNewWordContainer}
               type="text"
+              inputMode="text"
               autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="send"
               autoFocus
               placeholder="Enter word here..."
               value={input}
@@ -545,6 +550,9 @@ function SingleGameRoom() {
               readOnly={busy || hold !== null}
               onChange={(event) => setInput(event.target.value)}
             />
+            <button type="submit" className={styles.visuallyHidden}>
+              Submit word
+            </button>
           </form>
 
           {state.settings.show_reset && (

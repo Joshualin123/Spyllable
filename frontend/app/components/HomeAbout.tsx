@@ -2,10 +2,10 @@ export default function HomeAbout() {
   return (
     <section className="home-about" aria-labelledby="home-about-title">
       <h2 id="home-about-title" className="home-about-title">
-        What is Spyll·a·ble?
+        What is Spell·a·bl?
       </h2>
       <p>
-        Spyll·a·ble is a free multiplayer word-chain game where players take turns creating words
+        Spell·a·bl is a free multiplayer word-chain game where players take turns creating words
         using syllables from previously submitted words.
       </p>
       <p>
@@ -39,7 +39,7 @@ export default function HomeAbout() {
         <li>Keep the chain going for as long as possible!</li>
       </ol>
       <p>
-        Spyll·a·ble is designed to make vocabulary practice fun through competitive and cooperative
+        Spell·a·bl is designed to make vocabulary practice fun through competitive and cooperative
         multiplayer gameplay.
       </p>
     </section>

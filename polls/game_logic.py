@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from .database import draw_words, get_check_syllables
 
-MAX_PLAYERS_PER_ROOM = 8
+MAX_PLAYERS_PER_ROOM = 12
 ROOM_CODE_LENGTH = 6
 # Words kept ready so the next deal is a memory pop, not a database read.
 WORD_BATCH = 12
